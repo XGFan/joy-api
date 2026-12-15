@@ -140,7 +140,10 @@ func (d Document) Lint() []string {
 		if !success {
 			report("missing 2xx response")
 		}
-		if joy && !errorRef {
+		if p, ok := m["x-protocol"]; ok && str(p) == "" {
+			report("x-protocol must name the protocol")
+		}
+		if _, protocol := m["x-protocol"]; joy && !errorRef && !protocol {
 			report("missing 4xx response referencing Error")
 		}
 	}

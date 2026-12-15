@@ -146,3 +146,16 @@ docs-lint 每天检查全部服务的 `openapi.json`，结果推 Gatus。
 
 - 理由：加密只需要公钥；修改已有的加密文件要先解密，本机解密要插 YubiKey、首次输 PIN，会在执行中途打断用户。
 - 影响：被取代的旧 key 条目（如 vi-server 的 `VI_API_KEY`、mailhub 旧 secret 里的 `CLIENT_API_KEYS`）暂留在原 secret 里不再被读取，记入对应项目 TODO 待下次解密时清理。
+
+## 26. 兼容接口与 /v1 同在一份文档时，兼容接口标 `x-protocol`（实施中，2026-12-16）
+
+rainbow 的 Bark 兼容根路径和 `/v1/messages` 注册在同一个 huma API 上；兼容操作标 `x-protocol: bark`、`security: [{}]`，apikit 不对它做 Bearer 校验、不补 401/404 的 Error 响应，lint 不要求它引用 `Error`。
+
+- 理由：spec 要求一个服务一份文档、Bark 接口也注册成 huma 操作；文档根上的 `x-conventions` 只能整体声明，需要操作级的豁免标记。
+- 同时给 apikit 加两个可选项：`Authenticate`（沿用服务自有 key 体系，如 service key、bot token）和 `Mux`（注册到服务已有的 ServeMux，不套程序端口白名单，只用于没有 tinyauth 路径的端口）。
+
+## 27. 自有 key 体系的服务在没有 key 时返回 401（实施中，2026-12-16）
+
+"没配 key 返回 404" 只针对 `CLIENT_API_KEYS` 环境变量。沿用数据库里 key 的服务（mail-relay 的 bot key、rainbow 的 service key、chatrooms 的 bot token）一律按 key 无效返回 401；cwc 按任务要求在一把 key 都没有时返回 404。
+
+- 理由：这些 key 由页面动态增删，空表只是暂时状态，不是"程序面未启用"；两种做法都不放行请求。

@@ -22,7 +22,25 @@ type Options struct {
 	DisableConventions                     bool
 	Extensions                             map[string]any
 	Keys                                   Keys
-	Logger                                 *slog.Logger
+	// Authenticate replaces the Keys lookup for services that keep their own
+	// credentials (service keys, bot tokens). It receives the bearer token.
+	Authenticate func(ctx context.Context, token string) (caller string, ok bool)
+	// Mux registers operations on an existing ServeMux and skips the path
+	// whitelist. Only for ports without tinyauth routes.
+	Mux    *http.ServeMux
+	Logger *slog.Logger
+}
+
+// ProtocolExtension marks a protocol-compatible operation (such as Bark). It
+// authenticates by its own protocol and is exempt from the joy-v1 conventions.
+const ProtocolExtension = "x-protocol"
+
+// NoAuth documents an operation that needs no bearer token.
+var NoAuth = []map[string][]string{{}}
+
+func isProtocol(op *huma.Operation) bool {
+	_, ok := op.Extensions[ProtocolExtension]
+	return ok
 }
 
 type callerKey struct{}
@@ -53,20 +71,34 @@ func NewProgramAPI(opts Options) (huma.API, http.Handler) {
 		cfg.Extensions["x-conventions"] = "joy-v1"
 	}
 	cfg.OnAddOperation = []huma.AddOpFunc{documentAuth}
-	mux := http.NewServeMux()
+	mux := opts.Mux
+	if mux == nil {
+		mux = http.NewServeMux()
+	}
 	api := humago.New(mux, cfg)
 	logger := opts.Logger
 	if logger == nil {
 		logger = slog.Default()
 	}
 	api.UseMiddleware(func(ctx huma.Context, next func(huma.Context)) {
-		if len(opts.Keys.entries) == 0 {
+		if isProtocol(ctx.Operation()) {
+			next(ctx)
+			return
+		}
+		if opts.Authenticate == nil && len(opts.Keys.entries) == 0 {
 			_ = huma.WriteErr(api, ctx, 404, "Not found")
 			return
 		}
 		scheme, token, _ := strings.Cut(ctx.Header("Authorization"), " ")
-		name, ok := opts.Keys.Lookup(strings.TrimSpace(token))
-		if !ok || !strings.EqualFold(scheme, "Bearer") {
+		token = strings.TrimSpace(token)
+		var name string
+		ok := strings.EqualFold(scheme, "Bearer") && token != ""
+		if ok && opts.Authenticate != nil {
+			name, ok = opts.Authenticate(ctx.Context(), token)
+		} else if ok {
+			name, ok = opts.Keys.Lookup(token)
+		}
+		if !ok {
 			ctx.SetHeader("WWW-Authenticate", "Bearer")
 			_ = huma.WriteErr(api, ctx, 401, "Missing or invalid bearer token")
 			return
@@ -76,6 +108,15 @@ func NewProgramAPI(opts Options) (huma.API, http.Handler) {
 	})
 	// Huma v2.41 lazily initializes its spec cache without synchronization.
 	var specMu sync.Mutex
+	if opts.Mux != nil {
+		return api, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			if r.Method == http.MethodGet && r.URL.Path == "/openapi.json" {
+				specMu.Lock()
+				defer specMu.Unlock()
+			}
+			mux.ServeHTTP(w, r)
+		})
+	}
 	return api, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		// Reject ServeMux redirects and Huma's additional spec formats.
 		_, pattern := mux.Handler(r)
@@ -97,6 +138,9 @@ func NewProgramAPI(opts Options) (huma.API, http.Handler) {
 }
 
 func documentAuth(doc *huma.OpenAPI, op *huma.Operation) {
+	if isProtocol(op) {
+		return
+	}
 	schema := doc.Components.Schemas.Schema(reflect.TypeFor[Error](), true, "Error")
 	for _, status := range []int{http.StatusUnauthorized, http.StatusNotFound} {
 		code := strconv.Itoa(status)

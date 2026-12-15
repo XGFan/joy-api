@@ -206,3 +206,63 @@ func TestMCPOnly(t *testing.T) {
 		t.Error(w.Body.String())
 	}
 }
+
+func TestSharedMux(t *testing.T) {
+	mux := http.NewServeMux()
+	mux.HandleFunc("GET /healthz", func(w http.ResponseWriter, r *http.Request) { _, _ = io.WriteString(w, "ok") })
+	api, h := NewProgramAPI(Options{
+		Title: "Shared", Summary: "Shared mux", Description: "Shared mux.", PublicURL: "https://example.com",
+		Mux: mux, Logger: slog.New(slog.NewTextHandler(io.Discard, nil)),
+		Authenticate: func(_ context.Context, token string) (string, bool) { return "svc", token == "service-key" },
+	})
+	type out struct {
+		Body struct {
+			Caller string `json:"caller"`
+		}
+	}
+	huma.Register(api, huma.Operation{OperationID: "sendMessage", Method: "POST", Path: "/v1/messages", Summary: "Send"},
+		func(ctx context.Context, _ *struct{}) (*out, error) {
+			o := &out{}
+			o.Body.Caller = CallerFrom(ctx)
+			return o, nil
+		})
+	type pushIn struct {
+		Key  string `path:"key"`
+		Text string `path:"body"`
+	}
+	huma.Register(api, huma.Operation{OperationID: "pushBark", Method: "GET", Path: "/{key}/{body}", Summary: "Bark push",
+		Security: NoAuth, Extensions: map[string]any{ProtocolExtension: "bark"}},
+		func(ctx context.Context, in *pushIn) (*out, error) {
+			o := &out{}
+			o.Body.Caller = "bark:" + in.Key
+			return o, nil
+		})
+	for _, tc := range []struct {
+		method, path, auth string
+		status             int
+		want               string
+	}{
+		{"POST", "/v1/messages", "", 401, "unauthorized"},
+		{"POST", "/v1/messages", "Bearer wrong", 401, "unauthorized"},
+		{"POST", "/v1/messages", "Bearer service-key", 200, `"caller":"svc"`},
+		{"GET", "/dev1/hello%2F%2Fworld", "", 200, `"caller":"bark:dev1"`},
+		{"GET", "/healthz", "", 200, "ok"},
+	} {
+		w := request(h, tc.method, tc.path, tc.auth)
+		if w.Code != tc.status || !strings.Contains(w.Body.String(), tc.want) {
+			t.Error(tc.path, w.Code, w.Body.String())
+		}
+	}
+	w := request(h, "GET", "/openapi.json", "")
+	var doc map[string]any
+	if err := json.Unmarshal(w.Body.Bytes(), &doc); err != nil {
+		t.Fatal(err)
+	}
+	bark := doc["paths"].(map[string]any)["/{key}/{body}"].(map[string]any)["get"].(map[string]any)
+	if bark["x-protocol"] != "bark" || bark["responses"].(map[string]any)["401"] != nil {
+		t.Error(bark)
+	}
+	if sec, _ := json.Marshal(bark["security"]); string(sec) != "[{}]" {
+		t.Error(string(sec))
+	}
+}

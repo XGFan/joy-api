@@ -64,6 +64,7 @@ OpenAPI 里的全部描述、`llms.txt`、程序面错误的 `message` 用英文
 | `x-danger: high` | 操作 | 动真钱，或删除无法恢复的用户数据。删除能重建的配置或临时资源不标。条件允许时支持 `dry_run=true` |
 | `x-cost: true` | 操作 | 消耗付费资源（生图等），提醒 agent 不要在循环里反复调用 |
 | `x-mcp` | 根 | `{url, transport, auth, tools: [{name, description}]}`；`tools` 从 MCP 服务端注册的工具生成，不手写 |
+| `x-protocol: <协议名>` | 操作 | 协议兼容接口（如 `bark`）和遵守约定的接口在同一份文档里时，标在兼容接口上：按原协议鉴权与报错，lint 不对它套用第 5 节约定 |
 | `x-conventions` | 根 | `joy-v1`，表示遵守第 5 节 |
 
 没有 REST 程序面、只有 MCP 的服务（haa-hub）也提供 `/openapi.json`：`paths` 为空，信息全在 `x-mcp`。

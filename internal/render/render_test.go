@@ -74,6 +74,7 @@ func TestLint(t *testing.T) {
 		{"paths", object{}, "operation or x-mcp"}, {"paths", nil, "paths must"},
 		{"x-conventions", "v2", "joy-v1"}, {"x-cost", true, "belongs"}, {"x-danger", "high", "belongs"},
 		{"op.operationId", nil, "operationId"}, {"op.operationId", "List_Jobs", "operationId"}, {"op.operationId", "jobsList", "operationId"}, {"op.operationId", "getJob", "unique"},
+		{"op.x-protocol", "", "x-protocol"},
 		{"op.summary", " ", "summary"}, {"op.x-cost", false, "x-cost"}, {"op.x-danger", "low", "x-danger"}, {"op.x-mcp", object{}, "belongs"}, {"op.x-conventions", "joy-v1", "belongs"},
 		{"op.parameters", []any{object{"name": "a"}}, "parameter schema"},
 		{"op.requestBody", object{}, "requestBody schema"},
@@ -107,6 +108,17 @@ func TestLint(t *testing.T) {
 				t.Errorf("want %q, got %q", tc.issue, issues)
 			}
 		})
+	}
+}
+
+func TestLintProtocol(t *testing.T) {
+	d := fixture(t, "jobs")
+	op := obj(obj(obj(d["paths"])["/v1/jobs"])["post"])
+	op["x-protocol"] = "bark"
+	delete(obj(op["responses"]), "401")
+	delete(obj(op["responses"]), "404")
+	if issues := d.Lint(); len(issues) != 0 {
+		t.Error(issues)
 	}
 }
 
