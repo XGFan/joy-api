@@ -40,7 +40,7 @@ export function parseClientKeys(raw: string): Map<string, string> {
   const parts = raw.split(',');
   for (let i = 0; i < parts.length; i++) {
     const index = i + 1;
-    const entry = parts[i].trim();
+    const entry = (parts[i] ?? '').trim();
     const sep = entry.indexOf(':');
     if (sep === -1) {
       throw new Error(`Invalid CLIENT_API_KEYS entry ${index}: missing ':' separator`);
@@ -106,7 +106,7 @@ export function clientAuth(
 
     const authHeader = c.req.header('authorization') ?? '';
     const match = /^Bearer\s+(.+)$/i.exec(authHeader.trim());
-    const token = match ? match[1].trim() : '';
+    const token = match?.[1]?.trim() ?? '';
     const caller = token ? lookupKey(keys, token) : undefined;
 
     if (!caller) {

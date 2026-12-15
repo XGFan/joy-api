@@ -172,7 +172,7 @@ describe('clientAuth middleware', () => {
     expect(res.status).toBe(200);
     expect(await res.json()).toEqual({ caller: 'claude-code' });
     expect(logSpy).toHaveBeenCalledTimes(1);
-    const logged = String(logSpy.mock.calls[0][0]);
+    const logged = String(logSpy.mock.calls[0]?.[0]);
     expect(logged).toContain('claude-code');
     expect(logged).toContain('GET');
     expect(logged).toContain('/v1/items');
