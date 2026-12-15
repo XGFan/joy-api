@@ -19,6 +19,13 @@ type linter struct {
 }
 
 func (l linter) periodic(ctx context.Context, interval time.Duration) {
+	// NetworkPolicy rules reach a new pod's IP a few seconds after it starts;
+	// an immediate first run reports those upstreams as unreachable.
+	select {
+	case <-ctx.Done():
+		return
+	case <-time.After(min(interval, time.Minute)):
+	}
 	ticker := time.NewTicker(interval)
 	defer ticker.Stop()
 	for {

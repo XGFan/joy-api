@@ -135,7 +135,7 @@ docs-lint 每天检查全部服务的 `openapi.json`，结果推 Gatus。
 
 ## 24. docs-lint 在 api-docs 进程内定时跑，不用 CronJob（实施中，2026-12-16）
 
-`serve --lint-interval 24h` 启动后先跑一次，之后每 24 小时跑一次，结果推 Gatus；手动用 `kubectl exec deploy/api-docs -- api-docs lint`。
+`serve --lint-interval 24h` 启动 1 分钟后先跑一次（新 Pod 的 IP 要过几秒才进 NetworkPolicy 的放行规则），之后每 24 小时跑一次，结果推 Gatus；手动用 `kubectl exec deploy/api-docs -- api-docs lint`。
 
 - 理由：infra 的 flux-bump 要求自建镜像在 infra 里只出现一处，CronJob 再引用同一镜像会让部署失败。
 - 否决：单独构建 lint 镜像（多一条流水线）；CronJob 用 curl 触发 api-docs 的内部接口（要另开管理端口）。

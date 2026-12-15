@@ -73,7 +73,7 @@ func run(args []string, out io.Writer) error {
 	var interval time.Duration
 	if args[0] == "serve" {
 		flags.StringVar(&addr, "addr", ":8080", "HTTP listen address")
-		flags.DurationVar(&interval, "lint-interval", 0, "run lint at startup and periodically (0 disables)")
+		flags.DurationVar(&interval, "lint-interval", 0, "run lint one minute after startup and periodically (0 disables)")
 	}
 	if err := flags.Parse(args[1:]); err != nil {
 		return err

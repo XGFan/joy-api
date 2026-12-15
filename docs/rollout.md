@@ -7,13 +7,13 @@
 | temp-mail-hub | `temp-mail-hub` | Go net/http → huma | 新 `api` 端口 | `CLIENT_API_KEYS` | 根路径现在迁；管理页的 apiKey 设置退役 | 已上线 |
 | mailhub | `mailhub` | Hono → hono-openapi（已有） | 现有 client 端口 | `CLIENT_API_KEYS` 改成 `名字:key` | `/v1` 收窄现在做 | 已上线 |
 | google-voice-helper | `google-voice-helper` | FastAPI | 新 `api` 端口 | `CLIENT_API_KEYS` | 网页从 `/v1` 改调 `/api`，现在做 | 已上线 |
-| rainbow | `rainbow` | Go net/http → huma | 现有 ingest 端口 | service key（沿用） | `/api/v1/messages` 保留（teams-helper、claude-away-notify） | 未开始 |
+| rainbow | `rainbow` | Go net/http → huma | 现有 ingest 端口 | service key（沿用） | `/api/v1/messages` 保留（teams-helper、claude-away-notify） | 已上线 |
 | vi-server | `vi-server` | Go net/http → huma | 新 `api` 端口 | `CLIENT_API_KEYS`（替换 `VI_API_KEY`） | 无调用方，原地改造 | 已上线 |
 | pio | `pio` | Go chi → huma | 新 `api` 端口 | `CLIENT_API_KEYS` | 网页的 `/api/v1` 与集群内 `X-Api-Token` 不动 | 已上线 |
-| banana-lab | `banana` | Go gin → huma | 新 `api` 端口 | `CLIENT_API_KEYS` | — | 未开始 |
+| banana-lab | `banana` | Go gin → huma | 新 `api` 端口 | `CLIENT_API_KEYS` | — | 已上线 |
 | aip | `aip` | Hono → hono-openapi | 新 `api` 端口 | `CLIENT_API_KEYS` | `/internal` 不动（ixstock 在用） | 已上线 |
 | mail-relay | `mail-relay` | Hono → hono-openapi | 新 `api` 端口 | bot key（沿用） | `/api/bot` 保留（Muse） | 已上线 |
-| chatrooms | `chatrooms` | Hono → hono-openapi | 原端口（无 tinyauth） | bot token（沿用） | `/api` 保留（网页、cc-mod、hermes-plugin） | 未开始 |
+| chatrooms | `chatrooms` | Hono → hono-openapi | 原端口（无 tinyauth） | bot token（沿用） | `/api` 保留（网页、cc-mod、hermes-plugin） | 已上线 |
 | cwc | `cwc` | FastAPI | 新 `api` 端口 | 页面管理的 key（沿用） | — | 已上线 |
 | haa-hub | `haa` | TS（MCP） | 原 `/mcp` 的 Ingress 加 `/openapi.json` | `PLUGIN_KEY`（沿用） | — | 已上线 |
 
