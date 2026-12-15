@@ -1,0 +1,15 @@
+[project]
+name = "joy-api-shared-python"
+version = "1.0.0"
+description = "Shared FastAPI helpers for joy-api v1 services"
+requires-python = ">=3.10"
+dependencies = [
+    "fastapi>=0.115.0",
+    "pydantic>=2.0.0",
+]
+
+[dependency-groups]
+dev = [
+    "pytest>=8.0.0",
+    "httpx>=0.27.0",
+]
