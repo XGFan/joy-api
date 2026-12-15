@@ -132,3 +132,17 @@ docs-lint 每天检查全部服务的 `openapi.json`，结果推 Gatus。
 ## 23. 授权与完成标准（Q54、Q55、Q56）
 
 整个过程允许自行提交、推送默认分支、触发部署、建公开仓库；chatrooms 上用户未推送的 `20e6085` 随之推送。完成标准见 spec 第 9 节。规范没覆盖的情况按最贴近已有决定处理并记入本文件，只有会造成数据丢失或对外破坏才停下来问。
+
+## 24. docs-lint 在 api-docs 进程内定时跑，不用 CronJob（实施中，2026-12-16）
+
+`serve --lint-interval 24h` 启动后先跑一次，之后每 24 小时跑一次，结果推 Gatus；手动用 `kubectl exec deploy/api-docs -- api-docs lint`。
+
+- 理由：infra 的 flux-bump 要求自建镜像在 infra 里只出现一处，CronJob 再引用同一镜像会让部署失败。
+- 否决：单独构建 lint 镜像（多一条流水线）；CronJob 用 curl 触发 api-docs 的内部接口（要另开管理端口）。
+
+## 25. 新 key 写进新建的加密 secret 文件，不改已有的（实施中，2026-12-16）
+
+每个服务新建 `<服务>-client-keys.enc.yaml`，明文经管道直接交给 `sops encrypt`。
+
+- 理由：加密只需要公钥；修改已有的加密文件要先解密，本机解密要插 YubiKey、首次输 PIN，会在执行中途打断用户。
+- 影响：被取代的旧 key 条目（如 vi-server 的 `VI_API_KEY`、mailhub 旧 secret 里的 `CLIENT_API_KEYS`）暂留在原 secret 里不再被读取，记入对应项目 TODO 待下次解密时清理。

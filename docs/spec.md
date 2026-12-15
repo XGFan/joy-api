@@ -185,7 +185,7 @@ OpenAPI 里的全部描述、`llms.txt`、程序面错误的 `message` 用英文
 - 域名到服务 `openapi.json` 地址的对应关系是白名单，放在 infra 的 ConfigMap；不按请求头里的域名随意抓取。
 - 在集群内抓取 `openapi.json`，缓存 60 秒；抓取失败时用上次成功的版本，一次都没成功过返回 502。
 - 提供：每个服务域名下的 `/llms.txt`、`/llms-full.txt`、`/docs`；`docs.test4x.com` 的索引页和总入口 `/llms.txt`。
-- docs-lint：同一个二进制的子命令，CronJob 每天跑一次，抓全部 `openapi.json` 检查 3.3、3.4 节，结果推到 Gatus 的 external endpoint。
+- docs-lint：同一个二进制的 `lint` 子命令；`serve` 进程内每 24 小时跑一次，抓全部 `openapi.json` 检查 3.3、3.4 节，结果推到 Gatus 的 external endpoint `api_docs-lint`。也可以 `kubectl exec` 手动跑。
 
 ## 8. 旧路径与迁移
 
