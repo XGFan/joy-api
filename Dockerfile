@@ -45,4 +45,5 @@ HEALTHCHECK --interval=30s --timeout=10s --start-period=5s --retries=3 \
     CMD wget --no-verbose --tries=1 --spider http://localhost:8080/healthz || exit 1
 
 # Default command runs the HTTP server
-ENTRYPOINT ["/app/api-docs", "serve", "--config", "/etc/api-docs/config.yaml", "--addr", ":8080"]
+ENTRYPOINT ["/app/api-docs"]
+CMD ["serve", "--config", "/etc/api-docs/config.yaml", "--addr", ":8080"]
