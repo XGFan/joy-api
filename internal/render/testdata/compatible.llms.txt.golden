@@ -1,0 +1,11 @@
+# Chat
+
+> Generate chat replies.
+
+Use an OpenAI-compatible client with your account key.
+
+## Docs
+
+- [Full API reference](https://compatible.example.com/llms-full.txt): every endpoint with parameters, schemas and examples
+- [OpenAPI 3.1](https://compatible.example.com/openapi.json)
+- [Interactive docs](https://compatible.example.com/docs)

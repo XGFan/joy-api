@@ -1,0 +1,10 @@
+# Joy services
+
+> Discover Joy APIs and MCP tools. Follow each service link for authentication, usage and examples.
+
+## Services
+
+- [Mail](https://standard.example.com/llms.txt): Read messages.
+- [Chat](https://compatible.example.com/llms.txt): Generate chat replies.
+- [Tools](https://mcp.example.com/llms.txt): Find documents.
+- [Print](https://jobs.example.com/llms.txt): Queue print jobs.

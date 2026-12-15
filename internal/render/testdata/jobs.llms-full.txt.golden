@@ -1,0 +1,100 @@
+# Print
+
+> Queue print jobs.
+
+Get a key from the owner. Submit jobs and poll their status.
+
+Send `Authorization: Bearer $API_KEY`. Errors use HTTP status codes and `{"error":"code","message":"description"}`. Lists return `items`, `next_cursor` and `has_more`. Pass `next_cursor` as `cursor` with `limit` (default 20, maximum 100). For HTTP 202, wait `Retry-After` seconds and GET `poll_url` until `status` is `succeeded` or `failed`. On supported POSTs, reuse `Idempotency-Key` with the same body for 24 hours (a different body returns 409). On HTTP 429, wait `Retry-After` seconds before retrying.
+
+Base URL: https://jobs.example.com
+OpenAPI 3.1 spec: https://jobs.example.com/openapi.json
+
+## Endpoints
+
+### GET /v1/jobs
+
+List jobs
+
+| Parameter | In | Required | Description |
+|---|---|---|---|
+| `cursor` | query | no |  |
+| `limit` | query | no | default: `20`. minimum: `1`. maximum: `100`. |
+
+Response (JSON, HTTP 200):
+
+| Field | Type | Description |
+|---|---|---|
+| `has_more` | boolean | Required. |
+| `items` | object[] | Required. |
+| `items[].id` | string | Required. |
+| `items[].poll_url` | string | Required. |
+| `items[].status` | string | Required. Allowed values: `queued`, `running`, `succeeded`, `failed`. |
+| `next_cursor` | string or null | Required. |
+
+Example:
+
+```sh
+curl -s -H "Authorization: Bearer $API_KEY" 'https://jobs.example.com/v1/jobs?limit=20'
+```
+
+```json
+{"has_more":false,"items":[{"id":"job_1","poll_url":"/v1/jobs/job_1","status":"queued"}],"next_cursor":null}
+```
+
+### POST /v1/jobs
+
+> Warning: This operation may spend real money or permanently delete user data. Confirm before proceeding.
+
+> Cost: This operation incurs charges. Avoid repeated calls in loops.
+
+Create a paid print job
+
+Request body (JSON):
+
+| Field | Type | Description |
+|---|---|---|
+| `document` | string | Required. |
+
+Response (JSON, HTTP 202):
+
+| Field | Type | Description |
+|---|---|---|
+| `id` | string | Required. |
+| `poll_url` | string | Required. |
+| `status` | string | Required. Allowed values: `queued`, `running`, `succeeded`, `failed`. |
+
+Example:
+
+```sh
+curl -s -X POST -H "Authorization: Bearer $API_KEY" -H 'Content-Type: application/json' -d '{"document":"string"}' 'https://jobs.example.com/v1/jobs'
+```
+
+```json
+{"id":"job_1","poll_url":"/v1/jobs/job_1","status":"queued"}
+```
+
+### GET /v1/jobs/{id}
+
+Get job status
+
+| Parameter | In | Required | Description |
+|---|---|---|---|
+| `id` | path | yes |  |
+
+Response (JSON, HTTP 200):
+
+| Field | Type | Description |
+|---|---|---|
+| `id` | string | Required. |
+| `poll_url` | string | Required. |
+| `status` | string | Required. Allowed values: `queued`, `running`, `succeeded`, `failed`. |
+
+Example:
+
+```sh
+curl -s -H "Authorization: Bearer $API_KEY" 'https://jobs.example.com/v1/jobs/job_1'
+```
+
+```json
+{"id":"job_1","poll_url":"/v1/jobs/job_1","status":"queued"}
+```

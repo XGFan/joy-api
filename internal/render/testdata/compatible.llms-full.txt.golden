@@ -1,0 +1,60 @@
+# Chat
+
+> Generate chat replies.
+
+Use an OpenAI-compatible client with your account key.
+
+Base URL: https://compatible.example.com
+OpenAPI 3.1 spec: https://compatible.example.com/openapi.json
+
+## Endpoints
+
+### POST /v1/chat/completions
+
+Generate a completion
+
+Request body (JSON):
+
+| Field | Type | Description |
+|---|---|---|
+| `messages` | object[] | Required. |
+| `messages[].content` | string | Required. |
+| `messages[].role` | string | Required. |
+| `model` | string | Required. Allowed values: `small`, `large`. |
+
+Response (JSON, HTTP 200):
+
+| Field | Type | Description |
+|---|---|---|
+| `choices` | object[] | Required. |
+| `choices[].text` | string | Required. |
+
+Example:
+
+```sh
+curl -s -X POST -H "Authorization: Bearer $API_KEY" -H 'Content-Type: application/json' -d '{"messages":[{"content":"What'\''s new?","role":"user"}],"model":"small"}' 'https://compatible.example.com/v1/chat/completions'
+```
+
+```json
+{"choices":[{"text":"Hello!"}]}
+```
+
+### GET /v1/models
+
+List models
+
+Response (JSON, HTTP 200):
+
+| Field | Type | Description |
+|---|---|---|
+| `$` | string[] |  |
+
+Example:
+
+```sh
+curl -s 'https://compatible.example.com/v1/models'
+```
+
+```json
+["small","large"]
+```

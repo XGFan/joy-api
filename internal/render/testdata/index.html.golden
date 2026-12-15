@@ -1,0 +1,41 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Joy services</title>
+<link rel="stylesheet" href="/docs/tokens.css">
+<style>
+body{margin:0;background:var(--joy-bg);color:var(--joy-fg);font:var(--joy-text-md)/var(--joy-text-md-leading) var(--joy-font-sans)}
+main{max-width:var(--joy-reading-max);margin:var(--joy-space-12) auto;padding:0 var(--joy-page-gutter)}
+article{border-top:1px solid var(--joy-border);padding:var(--joy-space-5) 0}
+h2{margin:0;font-size:var(--joy-title-lg)}
+a{color:var(--joy-accent-text);text-underline-offset:.2em}
+nav{display:flex;gap:var(--joy-space-4);font-family:var(--joy-font-mono)}
+</style>
+</head>
+<body><main>
+<h1>Joy services</h1>
+<p>Browse interactive API docs or start with the <a href="/llms.txt">service index for agents</a>.</p>
+<article>
+<h2><a href="https://standard.example.com/docs">Mail</a></h2>
+<p>Read messages.</p>
+<nav><a href="https://standard.example.com/llms.txt">llms.txt</a><a href="https://standard.example.com/openapi.json">OpenAPI</a></nav>
+</article>
+<article>
+<h2><a href="https://compatible.example.com/docs">Chat</a></h2>
+<p>Generate chat replies.</p>
+<nav><a href="https://compatible.example.com/llms.txt">llms.txt</a><a href="https://compatible.example.com/openapi.json">OpenAPI</a></nav>
+</article>
+<article>
+<h2><a href="https://mcp.example.com/docs">Tools</a></h2>
+<p>Find documents.</p>
+<nav><a href="https://mcp.example.com/llms.txt">llms.txt</a><a href="https://mcp.example.com/openapi.json">OpenAPI</a></nav>
+</article>
+<article>
+<h2><a href="https://jobs.example.com/docs">Print</a></h2>
+<p>Queue print jobs.</p>
+<nav><a href="https://jobs.example.com/llms.txt">llms.txt</a><a href="https://jobs.example.com/openapi.json">OpenAPI</a></nav>
+</article>
+</main></body>
+</html>

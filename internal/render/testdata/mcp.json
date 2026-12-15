@@ -1,0 +1,30 @@
+{
+  "openapi": "3.1.0",
+  "info": {
+    "title": "Tools",
+    "summary": "Find documents.",
+    "description": "Connect an MCP client with an account key.",
+    "version": "1"
+  },
+  "servers": [
+    {
+      "url": "https://mcp.example.com"
+    }
+  ],
+  "paths": {},
+  "x-mcp": {
+    "url": "https://mcp.example.com/mcp",
+    "transport": "streamable-http",
+    "auth": "Bearer token",
+    "tools": [
+      {
+        "name": "search",
+        "description": "Search documents."
+      },
+      {
+        "name": "read",
+        "description": "Read a document."
+      }
+    ]
+  }
+}

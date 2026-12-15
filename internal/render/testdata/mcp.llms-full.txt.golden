@@ -1,0 +1,10 @@
+# Tools
+
+> Find documents.
+
+Connect an MCP client with an account key.
+
+MCP: connect to https://mcp.example.com/mcp via streamable-http. Authentication: Bearer token.
+
+- `search`: Search documents.
+- `read`: Read a document.

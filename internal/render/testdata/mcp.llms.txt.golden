@@ -1,0 +1,16 @@
+# Tools
+
+> Find documents.
+
+Connect an MCP client with an account key.
+
+MCP: connect to https://mcp.example.com/mcp via streamable-http. Authentication: Bearer token.
+
+- `search`: Search documents.
+- `read`: Read a document.
+
+## Docs
+
+- [Full API reference](https://mcp.example.com/llms-full.txt): every endpoint with parameters, schemas and examples
+- [OpenAPI 3.1](https://mcp.example.com/openapi.json)
+- [Interactive docs](https://mcp.example.com/docs)

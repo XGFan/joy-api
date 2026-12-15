@@ -1,0 +1,32 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Interactive API docs</title>
+  <link rel="stylesheet" href="/docs/tokens.css">
+  <script type="module" src="/docs/rapidoc-min.js"></script>
+  <style>
+    html, body { margin: 0; height: 100%; background: var(--joy-bg); color: var(--joy-fg); font-family: var(--joy-font-sans); }
+  </style>
+</head>
+<body>
+  <rapi-doc spec-url="/openapi.json" render-style="focused" show-header="false"
+    allow-authentication="true" allow-server-selection="false"
+    allow-spec-url-load="false" allow-spec-file-load="false" load-fonts="false"></rapi-doc>
+  <script>
+    const docs = document.querySelector('rapi-doc');
+    const style = getComputedStyle(document.documentElement);
+    function applyTheme() {
+      docs.setAttribute('theme', style.colorScheme);
+      for (const [attr, token] of Object.entries({
+        'primary-color': 'accent', 'bg-color': 'bg', 'text-color': 'fg',
+        'nav-bg-color': 'bg-subtle', 'nav-text-color': 'fg',
+        'regular-font': 'font-sans', 'mono-font': 'font-mono'
+      })) docs.setAttribute(attr, style.getPropertyValue('--joy-' + token).trim());
+    }
+    applyTheme();
+    matchMedia('(prefers-color-scheme: dark)').addEventListener('change', applyTheme);
+  </script>
+</body>
+</html>

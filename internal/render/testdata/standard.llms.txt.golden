@@ -1,0 +1,13 @@
+# Mail
+
+> Read messages.
+
+Ask the service owner for a key. Use a message ID to read its subject.
+
+Send `Authorization: Bearer $API_KEY`. Errors use HTTP status codes and `{"error":"code","message":"description"}`. Lists return `items`, `next_cursor` and `has_more`. Pass `next_cursor` as `cursor` with `limit` (default 20, maximum 100). For HTTP 202, wait `Retry-After` seconds and GET `poll_url` until `status` is `succeeded` or `failed`. On supported POSTs, reuse `Idempotency-Key` with the same body for 24 hours (a different body returns 409). On HTTP 429, wait `Retry-After` seconds before retrying.
+
+## Docs
+
+- [Full API reference](https://standard.example.com/llms-full.txt): every endpoint with parameters, schemas and examples
+- [OpenAPI 3.1](https://standard.example.com/openapi.json)
+- [Interactive docs](https://standard.example.com/docs)

@@ -1,0 +1,39 @@
+# Mail
+
+> Read messages.
+
+Ask the service owner for a key. Use a message ID to read its subject.
+
+Send `Authorization: Bearer $API_KEY`. Errors use HTTP status codes and `{"error":"code","message":"description"}`. Lists return `items`, `next_cursor` and `has_more`. Pass `next_cursor` as `cursor` with `limit` (default 20, maximum 100). For HTTP 202, wait `Retry-After` seconds and GET `poll_url` until `status` is `succeeded` or `failed`. On supported POSTs, reuse `Idempotency-Key` with the same body for 24 hours (a different body returns 409). On HTTP 429, wait `Retry-After` seconds before retrying.
+
+Base URL: https://standard.example.com
+OpenAPI 3.1 spec: https://standard.example.com/openapi.json
+
+## Endpoints
+
+### GET /v1/messages/{id}
+
+Get a message
+
+Returns the message subject.
+
+| Parameter | In | Required | Description |
+|---|---|---|---|
+| `id` | path | yes |  |
+
+Response (JSON, HTTP 200):
+
+| Field | Type | Description |
+|---|---|---|
+| `id` | string | Required. |
+| `subject` | string | Required. Title \| preview |
+
+Example:
+
+```sh
+curl -s -H "Authorization: Bearer $API_KEY" 'https://standard.example.com/v1/messages/msg_1'
+```
+
+```json
+{"id":"msg_1","subject":"Today's news"}
+```
