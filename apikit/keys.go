@@ -20,6 +20,7 @@ func ParseClientKeys(s string) (Keys, error) {
 		return keys, nil
 	}
 	seen := map[string]bool{}
+	digests := map[[sha256.Size]byte]bool{}
 	for i, pair := range strings.Split(s, ",") {
 		name, key, ok := strings.Cut(pair, ":")
 		name = strings.TrimSpace(name)
@@ -27,8 +28,13 @@ func ParseClientKeys(s string) (Keys, error) {
 		if !ok || name == "" || key == "" || seen[name] {
 			return Keys{}, fmt.Errorf("invalid or duplicate client at position %d", i+1)
 		}
+		digest := sha256.Sum256([]byte(key))
+		if digests[digest] {
+			return Keys{}, fmt.Errorf("duplicate key at position %d", i+1)
+		}
 		seen[name] = true
-		keys.entries = append(keys.entries, client{name, sha256.Sum256([]byte(key))})
+		digests[digest] = true
+		keys.entries = append(keys.entries, client{name, digest})
 	}
 	return keys, nil
 }

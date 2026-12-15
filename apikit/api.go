@@ -39,8 +39,8 @@ const ProtocolExtension = "x-protocol"
 var NoAuth = []map[string][]string{{}}
 
 func isProtocol(op *huma.Operation) bool {
-	_, ok := op.Extensions[ProtocolExtension]
-	return ok
+	name, _ := op.Extensions[ProtocolExtension].(string)
+	return name != ""
 }
 
 type callerKey struct{}
@@ -95,6 +95,7 @@ func NewProgramAPI(opts Options) (huma.API, http.Handler) {
 		ok := strings.EqualFold(scheme, "Bearer") && token != ""
 		if ok && opts.Authenticate != nil {
 			name, ok = opts.Authenticate(ctx.Context(), token)
+			ok = ok && name != ""
 		} else if ok {
 			name, ok = opts.Keys.Lookup(token)
 		}
@@ -110,7 +111,8 @@ func NewProgramAPI(opts Options) (huma.API, http.Handler) {
 	var specMu sync.Mutex
 	if opts.Mux != nil {
 		return api, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-			if r.Method == http.MethodGet && r.URL.Path == "/openapi.json" {
+			// Huma also serves /openapi.yaml and /openapi-3.0.* from the same cache.
+			if strings.HasPrefix(r.URL.Path, "/openapi") {
 				specMu.Lock()
 				defer specMu.Unlock()
 			}
@@ -122,8 +124,8 @@ func NewProgramAPI(opts Options) (huma.API, http.Handler) {
 		_, pattern := mux.Handler(r)
 		p := r.URL.Path
 		clean := path.Clean(p)
-		extraSpec := p == "/openapi.yaml" || p == "/openapi-3.0.json" || p == "/openapi-3.0.yaml"
-		if !strings.Contains(pattern, " ") || (p != clean && p != clean+"/") || extraSpec {
+		allowed := p == "/openapi.json" || strings.HasPrefix(p, "/v1/")
+		if !allowed || !strings.Contains(pattern, " ") || (p != clean && p != clean+"/") {
 			w.Header().Set("Content-Type", "application/json")
 			w.WriteHeader(404)
 			_ = json.NewEncoder(w).Encode(Error{404, "not_found", "Not found"})

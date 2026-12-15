@@ -20,7 +20,7 @@ import (
 )
 
 func TestKeys(t *testing.T) {
-	for _, bad := range []string{"a:1,a:2", "a: ", ":x", "a"} {
+	for _, bad := range []string{"a:1,a:2", "a:1,b:1", "a: ", ":x", "a"} {
 		if _, err := ParseClientKeys(bad); err == nil {
 			t.Error(bad)
 		}
@@ -63,6 +63,10 @@ func program(t *testing.T, keys string, logs io.Writer, disable bool) http.Handl
 	})
 	huma.Register(api, huma.Operation{OperationID: "startJob", Method: "POST", Path: "/v1/jobs", DefaultStatus: 202}, func(context.Context, *struct{}) (*Accepted, error) {
 		return NewAccepted("job_1", JobQueued, "/v1/jobs/job_1", 3), nil
+	})
+	// 误注册在 /v1 之外的操作也不能从程序端口进入。
+	huma.Register(api, huma.Operation{OperationID: "getInternal", Method: "GET", Path: "/internal/items", Summary: "Internal"}, func(ctx context.Context, _ *struct{}) (*testOutput, error) {
+		return &testOutput{}, nil
 	})
 	return h
 }
@@ -109,8 +113,8 @@ func TestProgram(t *testing.T) {
 			t.Error(logs)
 		}
 	}
-	for _, path := range []string{"/", "/v1/../api", "/openapi.yaml", "/openapi-3.0.json", "/docs", "/unknown"} {
-		w := request(h, "GET", path, "")
+	for _, path := range []string{"/", "/v1/../api", "/openapi.yaml", "/openapi-3.0.json", "/docs", "/unknown", "/internal/items"} {
+		w := request(h, "GET", path, "Bearer sample")
 		if w.Code != 404 || !strings.Contains(w.Body.String(), "not_found") {
 			t.Error(path, w.Code, w.Body.String())
 		}
@@ -213,7 +217,12 @@ func TestSharedMux(t *testing.T) {
 	api, h := NewProgramAPI(Options{
 		Title: "Shared", Summary: "Shared mux", Description: "Shared mux.", PublicURL: "https://example.com",
 		Mux: mux, Logger: slog.New(slog.NewTextHandler(io.Discard, nil)),
-		Authenticate: func(_ context.Context, token string) (string, bool) { return "svc", token == "service-key" },
+		Authenticate: func(_ context.Context, token string) (string, bool) {
+			if token == "nameless" {
+				return "", true
+			}
+			return "svc", token == "service-key"
+		},
 	})
 	type out struct {
 		Body struct {
@@ -237,12 +246,18 @@ func TestSharedMux(t *testing.T) {
 			o.Body.Caller = "bark:" + in.Key
 			return o, nil
 		})
+	// x-protocol 必须是非空协议名，否则照常要求 Bearer。
+	huma.Register(api, huma.Operation{OperationID: "getStatus", Method: "GET", Path: "/v1/status", Summary: "Status",
+		Extensions: map[string]any{ProtocolExtension: ""}},
+		func(ctx context.Context, _ *struct{}) (*out, error) { return &out{}, nil })
 	for _, tc := range []struct {
 		method, path, auth string
 		status             int
 		want               string
 	}{
 		{"POST", "/v1/messages", "", 401, "unauthorized"},
+		{"POST", "/v1/messages", "Bearer nameless", 401, "unauthorized"},
+		{"GET", "/v1/status", "", 401, "unauthorized"},
 		{"POST", "/v1/messages", "Bearer wrong", 401, "unauthorized"},
 		{"POST", "/v1/messages", "Bearer service-key", 200, `"caller":"svc"`},
 		{"GET", "/dev1/hello%2F%2Fworld", "", 200, `"caller":"bark:dev1"`},
