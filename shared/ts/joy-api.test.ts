@@ -8,6 +8,8 @@ import {
   ApiError,
   DEFAULT_IDEMPOTENCY_TTL_MS,
   ErrorSchema,
+  type IdempotencyRecord,
+  type IdempotencyStore,
   JobStatus,
   type JoyApiEnv,
   MemoryIdempotencyStore,
@@ -309,7 +311,17 @@ describe('Zod schemas and cursor helpers', () => {
     expect(encoded).toMatch(/^[A-Za-z0-9_-]+$/);
     expect(decodeCursor<typeof payload>(encoded)).toEqual(payload);
 
-    for (const bad of ['', 'not valid!', '!!!', Buffer.from('{bad').toString('base64url')]) {
+    for (const bad of [
+      '',
+      'not valid!',
+      '!!!',
+      Buffer.from('{bad').toString('base64url'),
+      encodeCursor(null),
+      encodeCursor([1, 2]),
+      encodeCursor('scalar'),
+      encodeCursor(42),
+      encodeCursor(true),
+    ]) {
       try {
         decodeCursor(bad);
         expect.unreachable(`expected decodeCursor(${JSON.stringify(bad)}) to throw`);
@@ -370,6 +382,282 @@ describe('idempotent & MemoryIdempotencyStore', () => {
       return { id: `job_${calls}` };
     });
     expect(afterExpiry).toEqual({ id: 'job_4' });
+  });
+
+  it('releases 4xx ApiError without saving so caller can fix and retry with same key', async () => {
+    const store = new MemoryIdempotencyStore();
+    let calls = 0;
+
+    await expect(
+      idempotent(store, 'alice', 'key-4xx', '{"amount":-1}', () => {
+        calls += 1;
+        throw apiError(422, 'invalid_request', 'amount must be positive');
+      }),
+    ).rejects.toMatchObject({
+      status: 422,
+      code: 'invalid_request',
+      message: 'amount must be positive',
+    });
+    expect(calls).toBe(1);
+
+    // Retry with corrected body and the same Idempotency-Key succeeds.
+    const fixed = await idempotent(store, 'alice', 'key-4xx', '{"amount":10}', () => {
+      calls += 1;
+      return { id: 'order_1' };
+    });
+    expect(fixed).toEqual({ id: 'order_1' });
+    expect(calls).toBe(2);
+
+    // Subsequent replay returns the saved success.
+    const replay = await idempotent(store, 'alice', 'key-4xx', '{"amount":10}', () => {
+      calls += 1;
+      return { id: 'order_2' };
+    });
+    expect(replay).toEqual({ id: 'order_1' });
+    expect(calls).toBe(2);
+  });
+
+  it('saves and replays 5xx ApiError and unexpected errors, rejecting different body with 409', async () => {
+    let clock = 1_000_000;
+    const store = new MemoryIdempotencyStore({ now: () => clock });
+    let upstreamCalls = 0;
+
+    // 5xx ApiError is saved and replayed with same status/code/message/headers.
+    await expect(
+      idempotent(store, 'alice', 'key-502', '{"x":1}', () => {
+        upstreamCalls += 1;
+        throw apiError(502, 'upstream_unavailable', 'Upstream timed out', {
+          'Retry-After': '5',
+        });
+      }),
+    ).rejects.toMatchObject({
+      status: 502,
+      code: 'upstream_unavailable',
+      message: 'Upstream timed out',
+      headers: { 'Retry-After': '5' },
+    });
+    expect(upstreamCalls).toBe(1);
+
+    await expect(
+      idempotent(store, 'alice', 'key-502', '{"x":1}', () => {
+        upstreamCalls += 1;
+        return { ok: true };
+      }),
+    ).rejects.toMatchObject({
+      status: 502,
+      code: 'upstream_unavailable',
+      message: 'Upstream timed out',
+      headers: { 'Retry-After': '5' },
+    });
+    expect(upstreamCalls).toBe(1);
+
+    // Different body on saved 5xx key still returns 409 conflict.
+    await expect(
+      idempotent(store, 'alice', 'key-502', '{"x":2}', () => ({ ok: true })),
+    ).rejects.toMatchObject({
+      status: 409,
+      code: 'conflict',
+    });
+
+    // Unexpected error is saved as 500 internal / "Internal server error" without leaking details.
+    let boomCalls = 0;
+    await expect(
+      idempotent(store, 'alice', 'key-boom', '{"y":1}', () => {
+        boomCalls += 1;
+        throw new Error('database password leaked');
+      }),
+    ).rejects.toMatchObject({
+      status: 500,
+      code: 'internal',
+      message: 'Internal server error',
+    });
+    expect(boomCalls).toBe(1);
+
+    await expect(
+      idempotent(store, 'alice', 'key-boom', '{"y":1}', () => {
+        boomCalls += 1;
+        return { ok: true };
+      }),
+    ).rejects.toMatchObject({
+      status: 500,
+      code: 'internal',
+      message: 'Internal server error',
+    });
+    expect(boomCalls).toBe(1);
+
+    await expect(
+      idempotent(store, 'alice', 'key-boom', '{"y":2}', () => ({ ok: true })),
+    ).rejects.toMatchObject({
+      status: 409,
+      code: 'conflict',
+    });
+
+    // After 24h TTL expires, the saved error expires and fn runs again.
+    clock += DEFAULT_IDEMPOTENCY_TTL_MS + 1;
+    const recovered = await idempotent(store, 'alice', 'key-502', '{"x":1}', () => {
+      upstreamCalls += 1;
+      return { ok: true };
+    });
+    expect(recovered).toEqual({ ok: true });
+    expect(upstreamCalls).toBe(2);
+  });
+
+  it('rejects concurrent in-flight requests with 409 conflict and replays once complete', async () => {
+    const store = new MemoryIdempotencyStore();
+    let calls = 0;
+    let resolveFirst: ((value: { id: string }) => void) | undefined;
+
+    const firstPromise = idempotent(
+      store,
+      'alice',
+      'key-concurrent',
+      '{"a":1}',
+      () =>
+        new Promise<{ id: string }>((resolve) => {
+          calls += 1;
+          resolveFirst = resolve;
+        }),
+    );
+
+    // Same key + same body while in-flight -> 409 conflict mentioning in-progress.
+    await expect(
+      idempotent(store, 'alice', 'key-concurrent', '{"a":1}', () => {
+        calls += 1;
+        return { id: 'duplicate' };
+      }),
+    ).rejects.toMatchObject({
+      status: 409,
+      code: 'conflict',
+      message: expect.stringMatching(/in progress/i),
+    });
+
+    // Same key + different body while in-flight -> 409 conflict.
+    await expect(
+      idempotent(store, 'alice', 'key-concurrent', '{"a":2}', () => {
+        calls += 1;
+        return { id: 'different' };
+      }),
+    ).rejects.toMatchObject({
+      status: 409,
+      code: 'conflict',
+    });
+
+    expect(calls).toBe(1);
+    resolveFirst?.({ id: 'job_1' });
+    expect(await firstPromise).toEqual({ id: 'job_1' });
+
+    // Once completed, replay returns cached result.
+    const replay = await idempotent(store, 'alice', 'key-concurrent', '{"a":1}', () => {
+      calls += 1;
+      return { id: 'should_not_run' };
+    });
+    expect(replay).toEqual({ id: 'job_1' });
+    expect(calls).toBe(1);
+  });
+
+  it('works with v1-compatible stores that only persist bodyHash and JSON-serialized result', async () => {
+    // Mirrors chatrooms' SqliteIdempotencyStore: stores only bodyHash and JSON.stringify(result).
+    const rows = new Map<string, { bodyHash: string; resultJson: string }>();
+    const legacyStore: IdempotencyStore = {
+      get(storeKey: string): IdempotencyRecord | undefined {
+        const row = rows.get(storeKey);
+        if (!row) return undefined;
+        return { bodyHash: row.bodyHash, result: JSON.parse(row.resultJson) };
+      },
+      set(storeKey: string, record: IdempotencyRecord): void {
+        rows.set(storeKey, {
+          bodyHash: record.bodyHash,
+          resultJson: JSON.stringify(record.result),
+        });
+      },
+    };
+
+    const app = new Hono();
+    app.onError(onError);
+    let calls = 0;
+
+    app.post('/v1/orders', async (c) => {
+      const bodyText = await c.req.text();
+      const key = c.req.header('Idempotency-Key');
+      const data = await idempotent(legacyStore, 'alice', key, bodyText, () => {
+        calls += 1;
+        const parsed = JSON.parse(bodyText) as { mode: string };
+        if (parsed.mode === 'bad') {
+          throw apiError(400, 'invalid_request', 'bad mode');
+        }
+        if (parsed.mode === '503') {
+          throw apiError(503, 'upstream_unavailable', 'Try later');
+        }
+        if (parsed.mode === 'crash') {
+          throw new Error('unexpected crash');
+        }
+        return { ok: true, calls };
+      });
+      return c.json(data);
+    });
+
+    // 503 saved and replayed through JSON-only store
+    const r1 = await app.request('/v1/orders', {
+      method: 'POST',
+      headers: { 'Idempotency-Key': 'k-503' },
+      body: JSON.stringify({ mode: '503' }),
+    });
+    expect(r1.status).toBe(503);
+    expect(await r1.json()).toEqual({
+      error: 'upstream_unavailable',
+      message: 'Try later',
+    });
+
+    const r2 = await app.request('/v1/orders', {
+      method: 'POST',
+      headers: { 'Idempotency-Key': 'k-503' },
+      body: JSON.stringify({ mode: '503' }),
+    });
+    expect(r2.status).toBe(503);
+    expect(await r2.json()).toEqual({
+      error: 'upstream_unavailable',
+      message: 'Try later',
+    });
+    expect(calls).toBe(1);
+
+    // Unexpected crash saved and replayed as 500 internal
+    const c1 = await app.request('/v1/orders', {
+      method: 'POST',
+      headers: { 'Idempotency-Key': 'k-crash' },
+      body: JSON.stringify({ mode: 'crash' }),
+    });
+    expect(c1.status).toBe(500);
+    expect(await c1.json()).toEqual({
+      error: 'internal',
+      message: 'Internal server error',
+    });
+
+    const c2 = await app.request('/v1/orders', {
+      method: 'POST',
+      headers: { 'Idempotency-Key': 'k-crash' },
+      body: JSON.stringify({ mode: 'crash' }),
+    });
+    expect(c2.status).toBe(500);
+    expect(await c2.json()).toEqual({
+      error: 'internal',
+      message: 'Internal server error',
+    });
+    expect(calls).toBe(2);
+
+    // 400 is not saved and can be retried with corrected body
+    const b1 = await app.request('/v1/orders', {
+      method: 'POST',
+      headers: { 'Idempotency-Key': 'k-400' },
+      body: JSON.stringify({ mode: 'bad' }),
+    });
+    expect(b1.status).toBe(400);
+    const b2 = await app.request('/v1/orders', {
+      method: 'POST',
+      headers: { 'Idempotency-Key': 'k-400' },
+      body: JSON.stringify({ mode: 'ok' }),
+    });
+    expect(b2.status).toBe(200);
+    expect(await b2.json()).toEqual({ ok: true, calls: 4 });
   });
 });
 

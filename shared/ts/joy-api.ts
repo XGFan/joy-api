@@ -2,7 +2,11 @@
  * Shared helpers for joy-api programmatic endpoints (Hono + hono-openapi + Zod).
  *
  * Source: github.com/XGFan/joy-api/shared/ts/joy-api.ts
- * Version: v1
+ * Version: v2
+ * Changes from v1:
+ * - `idempotent`: caches/replays 5xx `ApiError` and unexpected errors (as 500 `internal`),
+ *   releases 4xx `ApiError` for retry, and rejects concurrent in-flight same-key requests with 409.
+ * - `decodeCursor`: rejects JSON `null` and non-object values with 422 `invalid_request`.
  *
  * This file is designed to be copied verbatim into individual service repositories.
  */
@@ -189,8 +193,9 @@ export class ApiError extends Error {
     code: string,
     message: string,
     headers?: Record<string, string>,
+    options?: ErrorOptions,
   ) {
-    super(message);
+    super(message, options);
     this.name = 'ApiError';
     this.status = status;
     this.code = code || defaultErrorCode(status);
@@ -342,8 +347,8 @@ export function encodeCursor(data: unknown): string {
 }
 
 /**
- * Decode a base64url JSON cursor.
- * Throws a 422 `invalid_request` `ApiError` if the cursor is malformed.
+ * Decode a base64url JSON object cursor.
+ * Throws a 422 `invalid_request` `ApiError` if the cursor is malformed or not a JSON object.
  */
 export function decodeCursor<T = Record<string, unknown>>(cursor: string): T {
   if (!cursor || !BASE64URL_RE.test(cursor)) {
@@ -354,7 +359,11 @@ export function decodeCursor<T = Record<string, unknown>>(cursor: string): T {
     if (raw.toString('base64url') !== cursor) {
       throw new Error('non-canonical base64url');
     }
-    return JSON.parse(raw.toString('utf8')) as T;
+    const parsed: unknown = JSON.parse(raw.toString('utf8'));
+    if (typeof parsed !== 'object' || parsed === null || Array.isArray(parsed)) {
+      throw new Error('cursor must be a JSON object');
+    }
+    return parsed as T;
   } catch {
     throw apiError(422, 'invalid_request', 'Invalid pagination cursor');
   }
@@ -366,9 +375,17 @@ export function decodeCursor<T = Record<string, unknown>>(cursor: string): T {
 
 export const DEFAULT_IDEMPOTENCY_TTL_MS = 24 * 60 * 60 * 1000;
 
+export interface IdempotencyError {
+  readonly status: ContentfulStatusCode;
+  readonly code: string;
+  readonly message: string;
+  readonly headers?: Record<string, string>;
+}
+
 export interface IdempotencyRecord<T = unknown> {
   readonly bodyHash: string;
   readonly result: T;
+  readonly error?: IdempotencyError;
 }
 
 export interface IdempotencyStore {
@@ -429,13 +446,160 @@ export class MemoryIdempotencyStore implements IdempotencyStore {
   }
 }
 
+const STORED_ERROR_MARKER = '__joy_api_idempotency_error__';
+
+interface StoredErrorEnvelope {
+  readonly [STORED_ERROR_MARKER]: 1;
+  readonly status: ContentfulStatusCode;
+  readonly code: string;
+  readonly message: string;
+  readonly headers?: Record<string, string>;
+}
+
+const inFlightByStore = new WeakMap<IdempotencyStore, Map<string, string>>();
+
+function getInFlightMap(store: IdempotencyStore): Map<string, string> {
+  let map = inFlightByStore.get(store);
+  if (!map) {
+    map = new Map<string, string>();
+    inFlightByStore.set(store, map);
+  }
+  return map;
+}
+
+function isPromiseLike<T>(value: T | Promise<T>): value is Promise<T> {
+  return (
+    typeof value === 'object' &&
+    value !== null &&
+    typeof (value as PromiseLike<T>).then === 'function'
+  );
+}
+
+function makeErrorRecord(bodyHash: string, error: IdempotencyError): IdempotencyRecord {
+  const copiedHeaders = error.headers ? { ...error.headers } : undefined;
+  const envelope: StoredErrorEnvelope = copiedHeaders
+    ? {
+        [STORED_ERROR_MARKER]: 1,
+        status: error.status,
+        code: error.code,
+        message: error.message,
+        headers: copiedHeaders,
+      }
+    : {
+        [STORED_ERROR_MARKER]: 1,
+        status: error.status,
+        code: error.code,
+        message: error.message,
+      };
+  const storedError: IdempotencyError = copiedHeaders
+    ? {
+        status: error.status,
+        code: error.code,
+        message: error.message,
+        headers: { ...copiedHeaders },
+      }
+    : {
+        status: error.status,
+        code: error.code,
+        message: error.message,
+      };
+  return {
+    bodyHash,
+    result: envelope,
+    error: storedError,
+  };
+}
+
+function extractStoredError(record: IdempotencyRecord): IdempotencyError | undefined {
+  if (record.error) {
+    return record.error;
+  }
+  const value = record.result;
+  if (
+    typeof value === 'object' &&
+    value !== null &&
+    (value as Record<string, unknown>)[STORED_ERROR_MARKER] === 1
+  ) {
+    const obj = value as Record<string, unknown>;
+    const status = obj['status'];
+    const code = obj['code'];
+    const message = obj['message'];
+    if (
+      typeof status === 'number' &&
+      typeof code === 'string' &&
+      typeof message === 'string'
+    ) {
+      const rawHeaders = obj['headers'];
+      let headers: Record<string, string> | undefined;
+      if (typeof rawHeaders === 'object' && rawHeaders !== null && !Array.isArray(rawHeaders)) {
+        headers = {};
+        for (const [k, v] of Object.entries(rawHeaders)) {
+          if (typeof v === 'string') {
+            headers[k] = v;
+          }
+        }
+      }
+      return headers
+        ? { status: status as ContentfulStatusCode, code, message, headers }
+        : { status: status as ContentfulStatusCode, code, message };
+    }
+  }
+  return undefined;
+}
+
+function throwIfInFlight(
+  inFlight: Map<string, string>,
+  storeKey: string,
+  bodyHash: string,
+): void {
+  const pendingBodyHash = inFlight.get(storeKey);
+  if (pendingBodyHash !== undefined) {
+    if (pendingBodyHash !== bodyHash) {
+      throw apiError(
+        409,
+        'conflict',
+        'Idempotency-Key already used with a different request body',
+      );
+    }
+    throw apiError(
+      409,
+      'conflict',
+      'A request with this Idempotency-Key is already in progress',
+    );
+  }
+}
+
+function replayRecord<T>(record: IdempotencyRecord, bodyHash: string): T {
+  if (record.bodyHash !== bodyHash) {
+    throw apiError(
+      409,
+      'conflict',
+      'Idempotency-Key already used with a different request body',
+    );
+  }
+  const storedErr = extractStoredError(record);
+  if (storedErr) {
+    throw new ApiError(
+      storedErr.status,
+      storedErr.code,
+      storedErr.message,
+      storedErr.headers ? { ...storedErr.headers } : undefined,
+    );
+  }
+  return record.result as T;
+}
+
 /**
  * Execute `fn` with idempotency protection keyed by `(caller, key)`:
  * - If `key` is empty/undefined, `fn` runs directly without caching.
- * - If `(caller, key)` was already executed with the same `bodyText`, returns
- *   the cached first result without re-running `fn`.
- * - If `(caller, key)` was already executed with a different `bodyText`, throws
- *   a 409 `conflict` `ApiError`.
+ * - If `(caller, key)` is currently in progress, throws a 409 `conflict` `ApiError`.
+ * - If `(caller, key)` already completed with the same `bodyText`, replays the cached
+ *   success value or cached error response without re-running `fn`.
+ * - If `(caller, key)` was used with a different `bodyText`, throws a 409 `conflict` `ApiError`.
+ * - If `fn` throws a 4xx `ApiError`, the slot is released without saving so the caller can
+ *   fix the request and retry with the same key.
+ * - If `fn` throws a 5xx `ApiError` or any other error, the error response (500 `internal` /
+ *   `"Internal server error"` for non-`ApiError`) is saved and replayed for the TTL.
  */
 export async function idempotent<T>(
   store: IdempotencyStore,
@@ -450,22 +614,63 @@ export async function idempotent<T>(
 
   const storeKey = `${caller}\0${key}`;
   const bodyHash = createHash('sha256').update(bodyText, 'utf8').digest('hex');
+  const inFlight = getInFlightMap(store);
 
-  const existing = await store.get(storeKey);
+  throwIfInFlight(inFlight, storeKey, bodyHash);
+
+  const maybeExisting = store.get(storeKey);
+  const existing = isPromiseLike(maybeExisting) ? await maybeExisting : maybeExisting;
   if (existing) {
-    if (existing.bodyHash !== bodyHash) {
-      throw apiError(
-        409,
-        'conflict',
-        'Idempotency-Key already used with a different request body',
-      );
-    }
-    return existing.result as T;
+    return replayRecord<T>(existing, bodyHash);
   }
 
-  const result = await fn();
-  await store.set(storeKey, { bodyHash, result });
-  return result;
+  throwIfInFlight(inFlight, storeKey, bodyHash);
+  inFlight.set(storeKey, bodyHash);
+
+  try {
+    let result: T;
+    try {
+      result = await fn();
+    } catch (err) {
+      if (err instanceof ApiError && err.status >= 400 && err.status < 500) {
+        throw err;
+      }
+      if (err instanceof ApiError) {
+        const storedErr: IdempotencyError = err.headers
+          ? {
+              status: err.status,
+              code: err.code,
+              message: err.message,
+              headers: { ...err.headers },
+            }
+          : {
+              status: err.status,
+              code: err.code,
+              message: err.message,
+            };
+        await store.set(storeKey, makeErrorRecord(bodyHash, storedErr));
+        throw err;
+      }
+      const storedErr: IdempotencyError = {
+        status: 500,
+        code: 'internal',
+        message: 'Internal server error',
+      };
+      await store.set(storeKey, makeErrorRecord(bodyHash, storedErr));
+      throw new ApiError(
+        storedErr.status,
+        storedErr.code,
+        storedErr.message,
+        undefined,
+        { cause: err },
+      );
+    }
+
+    await store.set(storeKey, { bodyHash, result });
+    return result;
+  } finally {
+    inFlight.delete(storeKey);
+  }
 }
 
 // ---------------------------------------------------------------------------

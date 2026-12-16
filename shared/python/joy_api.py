@@ -1,7 +1,12 @@
 """Shared helpers for joy-api programmatic endpoints (FastAPI + Pydantic).
 
 Source: github.com/XGFan/joy-api/shared/python/joy_api.py
-Version: v1
+Version: v2
+Changes from v1:
+- `idempotent` / `idempotent_async`: caches/replays 5xx `ApiError` and unexpected errors
+  (as 500 `internal`), releases 4xx `ApiError` for retry, and rejects concurrent in-flight
+  same-key requests with 409.
+- `decode_cursor`: rejects JSON `null` and non-object values with 422 `invalid_request`.
 
 This file is designed to be copied verbatim into individual service repositories.
 """
@@ -14,7 +19,9 @@ import hmac
 import json
 import logging
 import re
+import threading
 import time
+import weakref
 from collections.abc import Awaitable, Callable, Mapping
 from dataclasses import dataclass
 from enum import Enum
@@ -302,10 +309,11 @@ def encode_cursor(data: Any) -> str:
     return base64.urlsafe_b64encode(raw).rstrip(b"=").decode("ascii")
 
 
-def decode_cursor(cursor: str) -> Any:
-    """Decode an unpadded base64url JSON cursor.
+def decode_cursor(cursor: str) -> dict[str, Any]:
+    """Decode an unpadded base64url JSON object cursor.
 
-    Raises 422 ``invalid_request`` ``ApiError`` if the cursor is malformed.
+    Raises 422 ``invalid_request`` ``ApiError`` if the cursor is malformed or
+    does not decode to a JSON object.
     """
     if not cursor or not _BASE64URL_RE.match(cursor):
         raise ApiError(422, "invalid_request", "Invalid pagination cursor")
@@ -314,7 +322,10 @@ def decode_cursor(cursor: str) -> Any:
         raw = base64.urlsafe_b64decode(padded.encode("ascii"))
         if base64.urlsafe_b64encode(raw).rstrip(b"=").decode("ascii") != cursor:
             raise ValueError("non-canonical base64url")
-        return json.loads(raw.decode("utf-8"))
+        parsed = json.loads(raw.decode("utf-8"))
+        if not isinstance(parsed, dict):
+            raise ValueError("cursor must be a JSON object")
+        return parsed
     except Exception as exc:
         raise ApiError(422, "invalid_request", "Invalid pagination cursor") from exc
 
@@ -327,9 +338,18 @@ DEFAULT_IDEMPOTENCY_TTL_SECONDS: float = 24 * 60 * 60
 
 
 @dataclass(frozen=True)
+class IdempotencyError:
+    status: int
+    code: str
+    message: str
+    headers: dict[str, str] | None = None
+
+
+@dataclass(frozen=True)
 class IdempotencyRecord:
     body_hash: str
     result: Any
+    error: IdempotencyError | None = None
 
 
 class IdempotencyStore(Protocol):
@@ -355,16 +375,18 @@ class MemoryIdempotencyStore:
         self._ttl_seconds = ttl_seconds
         self._clock = clock
         self._entries: dict[str, tuple[IdempotencyRecord, float]] = {}
+        self._lock = threading.Lock()
 
     def get(self, store_key: str) -> IdempotencyRecord | None:
-        entry = self._entries.get(store_key)
-        if entry is None:
-            return None
-        record, expires_at = entry
-        if expires_at <= self._clock():
-            self._entries.pop(store_key, None)
-            return None
-        return record
+        with self._lock:
+            entry = self._entries.get(store_key)
+            if entry is None:
+                return None
+            record, expires_at = entry
+            if expires_at <= self._clock():
+                self._entries.pop(store_key, None)
+                return None
+            return record
 
     def set(
         self,
@@ -372,15 +394,146 @@ class MemoryIdempotencyStore:
         record: IdempotencyRecord,
         ttl_seconds: float | None = None,
     ) -> None:
-        now = self._clock()
-        self._prune(now)
-        ttl = self._ttl_seconds if ttl_seconds is None else ttl_seconds
-        self._entries[store_key] = (record, now + ttl)
+        with self._lock:
+            now = self._clock()
+            self._prune(now)
+            ttl = self._ttl_seconds if ttl_seconds is None else ttl_seconds
+            self._entries[store_key] = (record, now + ttl)
 
     def _prune(self, now: float) -> None:
         expired = [k for k, (_, exp) in self._entries.items() if exp <= now]
         for k in expired:
             self._entries.pop(k, None)
+
+
+_STORED_ERROR_MARKER = "__joy_api_idempotency_error__"
+
+
+class _InFlightState:
+    __slots__ = ("lock", "keys")
+
+    def __init__(self) -> None:
+        self.lock = threading.Lock()
+        self.keys: dict[str, str] = {}
+
+
+_IN_FLIGHT_LOCK = threading.Lock()
+_IN_FLIGHT_STORES: weakref.WeakKeyDictionary[Any, _InFlightState] = (
+    weakref.WeakKeyDictionary()
+)
+_IN_FLIGHT_FALLBACK: dict[int, _InFlightState] = {}
+
+
+def _get_in_flight_state(store: IdempotencyStore) -> _InFlightState:
+    with _IN_FLIGHT_LOCK:
+        try:
+            state = _IN_FLIGHT_STORES.get(store)
+            if state is None:
+                state = _InFlightState()
+                _IN_FLIGHT_STORES[store] = state
+            return state
+        except TypeError:
+            store_id = id(store)
+            state = _IN_FLIGHT_FALLBACK.get(store_id)
+            if state is None:
+                state = _InFlightState()
+                _IN_FLIGHT_FALLBACK[store_id] = state
+            return state
+
+
+def _make_error_record(body_hash: str, error: IdempotencyError) -> IdempotencyRecord:
+    copied_headers = dict(error.headers) if error.headers else None
+    envelope: dict[str, Any] = {
+        _STORED_ERROR_MARKER: 1,
+        "status": error.status,
+        "code": error.code,
+        "message": error.message,
+    }
+    if copied_headers is not None:
+        envelope["headers"] = copied_headers
+    stored_error = IdempotencyError(
+        status=error.status,
+        code=error.code,
+        message=error.message,
+        headers=dict(copied_headers) if copied_headers is not None else None,
+    )
+    return IdempotencyRecord(body_hash=body_hash, result=envelope, error=stored_error)
+
+
+def _extract_stored_error(record: IdempotencyRecord) -> IdempotencyError | None:
+    if record.error is not None:
+        return record.error
+    value = record.result
+    if isinstance(value, dict) and value.get(_STORED_ERROR_MARKER) == 1:
+        status = value.get("status")
+        code = value.get("code")
+        message = value.get("message")
+        if (
+            isinstance(status, int)
+            and not isinstance(status, bool)
+            and isinstance(code, str)
+            and isinstance(message, str)
+        ):
+            raw_headers = value.get("headers")
+            headers: dict[str, str] | None = None
+            if isinstance(raw_headers, dict):
+                headers = {
+                    k: v
+                    for k, v in raw_headers.items()
+                    if isinstance(k, str) and isinstance(v, str)
+                }
+            return IdempotencyError(
+                status=status,
+                code=code,
+                message=message,
+                headers=headers,
+            )
+    return None
+
+
+def _replay_record(record: IdempotencyRecord, body_hash: str) -> Any:
+    if record.body_hash != body_hash:
+        raise ApiError(
+            409,
+            "conflict",
+            "Idempotency-Key already used with a different request body",
+        )
+    stored_err = _extract_stored_error(record)
+    if stored_err is not None:
+        raise ApiError(
+            stored_err.status,
+            stored_err.code,
+            stored_err.message,
+            headers=dict(stored_err.headers) if stored_err.headers else None,
+        )
+    return record.result
+
+
+def _acquire_or_replay(
+    store: IdempotencyStore,
+    state: _InFlightState,
+    store_key: str,
+    body_hash: str,
+) -> tuple[bool, Any]:
+    with state.lock:
+        pending_hash = state.keys.get(store_key)
+        if pending_hash is not None:
+            if pending_hash != body_hash:
+                raise ApiError(
+                    409,
+                    "conflict",
+                    "Idempotency-Key already used with a different request body",
+                )
+            raise ApiError(
+                409,
+                "conflict",
+                "A request with this Idempotency-Key is already in progress",
+            )
+        existing = store.get(store_key)
+        if existing is not None:
+            return True, _replay_record(existing, body_hash)
+        state.keys[store_key] = body_hash
+        return False, None
 
 
 def _hash_body(body_text: str | bytes) -> str:
@@ -398,30 +551,57 @@ def idempotent(
     """Execute *fn* with idempotency protection keyed by ``(caller, key)``.
 
     - If *key* is empty or ``None``, runs *fn* directly without caching.
-    - If ``(caller, key)`` already ran with the same *body_text*, returns the
-      cached first result without re-running *fn*.
-    - If ``(caller, key)`` already ran with a different *body_text*, raises 409
+    - If ``(caller, key)`` is currently in progress, raises 409 ``conflict``.
+    - If ``(caller, key)`` already completed with the same *body_text*, replays
+      the cached result or cached error response without re-running *fn*.
+    - If ``(caller, key)`` was used with a different *body_text*, raises 409
       ``conflict`` ``ApiError``.
+    - If *fn* raises a 4xx ``ApiError``, the slot is released without saving so
+      the caller can fix the request and retry with the same key.
+    - If *fn* raises a 5xx ``ApiError`` or any other ``Exception``, the error
+      response (500 ``internal`` / ``"Internal server error"`` for non-``ApiError``)
+      is saved and replayed for the TTL.
     """
     if not key:
         return fn()
 
     store_key = f"{caller}\0{key}"
     body_hash = _hash_body(body_text)
+    state = _get_in_flight_state(store)
 
-    existing = store.get(store_key)
-    if existing is not None:
-        if existing.body_hash != body_hash:
-            raise ApiError(
-                409,
-                "conflict",
-                "Idempotency-Key already used with a different request body",
+    replayed, cached = _acquire_or_replay(store, state, store_key, body_hash)
+    if replayed:
+        return cached
+
+    try:
+        try:
+            result = fn()
+        except ApiError as exc:
+            if 400 <= exc.status < 500:
+                raise
+            stored_err = IdempotencyError(
+                status=exc.status,
+                code=exc.code,
+                message=exc.message,
+                headers=dict(exc.headers) if exc.headers else None,
             )
-        return existing.result
+            store.set(store_key, _make_error_record(body_hash, stored_err))
+            raise
+        except Exception as exc:
+            logger.exception("Unhandled exception in idempotent handler: %s", exc)
+            stored_err = IdempotencyError(
+                status=500,
+                code="internal",
+                message="Internal server error",
+            )
+            store.set(store_key, _make_error_record(body_hash, stored_err))
+            raise ApiError(500, "internal", "Internal server error") from exc
 
-    result = fn()
-    store.set(store_key, IdempotencyRecord(body_hash=body_hash, result=result))
-    return result
+        store.set(store_key, IdempotencyRecord(body_hash=body_hash, result=result))
+        return result
+    finally:
+        with state.lock:
+            state.keys.pop(store_key, None)
 
 
 async def idempotent_async(
@@ -437,20 +617,41 @@ async def idempotent_async(
 
     store_key = f"{caller}\0{key}"
     body_hash = _hash_body(body_text)
+    state = _get_in_flight_state(store)
 
-    existing = store.get(store_key)
-    if existing is not None:
-        if existing.body_hash != body_hash:
-            raise ApiError(
-                409,
-                "conflict",
-                "Idempotency-Key already used with a different request body",
+    replayed, cached = _acquire_or_replay(store, state, store_key, body_hash)
+    if replayed:
+        return cached
+
+    try:
+        try:
+            result = await fn()
+        except ApiError as exc:
+            if 400 <= exc.status < 500:
+                raise
+            stored_err = IdempotencyError(
+                status=exc.status,
+                code=exc.code,
+                message=exc.message,
+                headers=dict(exc.headers) if exc.headers else None,
             )
-        return existing.result
+            store.set(store_key, _make_error_record(body_hash, stored_err))
+            raise
+        except Exception as exc:
+            logger.exception("Unhandled exception in idempotent handler: %s", exc)
+            stored_err = IdempotencyError(
+                status=500,
+                code="internal",
+                message="Internal server error",
+            )
+            store.set(store_key, _make_error_record(body_hash, stored_err))
+            raise ApiError(500, "internal", "Internal server error") from exc
 
-    result = await fn()
-    store.set(store_key, IdempotencyRecord(body_hash=body_hash, result=result))
-    return result
+        store.set(store_key, IdempotencyRecord(body_hash=body_hash, result=result))
+        return result
+    finally:
+        with state.lock:
+            state.keys.pop(store_key, None)
 
 
 # ---------------------------------------------------------------------------

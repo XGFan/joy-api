@@ -1,7 +1,10 @@
 from __future__ import annotations
 
+import asyncio
 import base64
+import json
 import logging
+import threading
 from collections.abc import Iterator, Mapping
 from typing import Any
 
@@ -15,6 +18,7 @@ from joy_api import (
     Accepted,
     ApiError,
     ErrorBody,
+    IdempotencyRecord,
     JobStatus,
     MemoryIdempotencyStore,
     Page,
@@ -255,7 +259,17 @@ def test_models_and_cursors() -> None:
     assert decode_cursor(encoded) == payload
 
     bad_json_cursor = base64.urlsafe_b64encode(b"{bad").rstrip(b"=").decode("ascii")
-    for bad in ["", "not valid!", "!!!", bad_json_cursor]:
+    for bad in [
+        "",
+        "not valid!",
+        "!!!",
+        bad_json_cursor,
+        encode_cursor(None),
+        encode_cursor([1, 2]),
+        encode_cursor("scalar"),
+        encode_cursor(42),
+        encode_cursor(True),
+    ]:
         with pytest.raises(ApiError) as exc_info:
             decode_cursor(bad)
         assert exc_info.value.status == 422
@@ -300,8 +314,6 @@ def test_idempotent_sync_and_ttl() -> None:
 
 
 def test_idempotent_async() -> None:
-    import asyncio
-
     store = MemoryIdempotencyStore()
     calls = 0
 
@@ -320,6 +332,316 @@ def test_idempotent_async() -> None:
         assert exc_info.value.status == 409
 
     asyncio.run(run())
+
+
+def test_idempotent_sync_failure_semantics() -> None:
+    now = [1000.0]
+    store = MemoryIdempotencyStore(clock=lambda: now[0])
+
+    # 4xx ApiError is NOT saved; caller can fix and retry with same key.
+    calls_4xx = 0
+
+    def fail_4xx() -> dict[str, str]:
+        nonlocal calls_4xx
+        calls_4xx += 1
+        raise ApiError(422, "invalid_request", "amount must be positive")
+
+    with pytest.raises(ApiError) as exc_4xx:
+        idempotent(store, "alice", "k-4xx", '{"amount":-1}', fail_4xx)
+    assert exc_4xx.value.status == 422
+    assert exc_4xx.value.code == "invalid_request"
+    assert calls_4xx == 1
+
+    def succeed_after_4xx() -> dict[str, str]:
+        nonlocal calls_4xx
+        calls_4xx += 1
+        return {"id": "order_1"}
+
+    assert idempotent(store, "alice", "k-4xx", '{"amount":10}', succeed_after_4xx) == {
+        "id": "order_1"
+    }
+    assert calls_4xx == 2
+    assert idempotent(store, "alice", "k-4xx", '{"amount":10}', succeed_after_4xx) == {
+        "id": "order_1"
+    }
+    assert calls_4xx == 2
+
+    # 5xx ApiError IS saved and replayed with same status, code, message, headers.
+    calls_5xx = 0
+
+    def fail_502() -> dict[str, str]:
+        nonlocal calls_5xx
+        calls_5xx += 1
+        raise ApiError(
+            502,
+            "upstream_unavailable",
+            "Upstream timed out",
+            headers={"Retry-After": "5"},
+        )
+
+    with pytest.raises(ApiError) as exc_502_first:
+        idempotent(store, "alice", "k-502", '{"x":1}', fail_502)
+    assert exc_502_first.value.status == 502
+    assert exc_502_first.value.code == "upstream_unavailable"
+    assert exc_502_first.value.message == "Upstream timed out"
+    assert exc_502_first.value.headers == {"Retry-After": "5"}
+    assert calls_5xx == 1
+
+    with pytest.raises(ApiError) as exc_502_replay:
+        idempotent(store, "alice", "k-502", '{"x":1}', fail_502)
+    assert exc_502_replay.value.status == 502
+    assert exc_502_replay.value.code == "upstream_unavailable"
+    assert exc_502_replay.value.message == "Upstream timed out"
+    assert exc_502_replay.value.headers == {"Retry-After": "5"}
+    assert calls_5xx == 1
+
+    with pytest.raises(ApiError) as exc_502_diff:
+        idempotent(store, "alice", "k-502", '{"x":2}', fail_502)
+    assert exc_502_diff.value.status == 409
+    assert exc_502_diff.value.code == "conflict"
+
+    # Unexpected exception IS saved and replayed as 500 internal / "Internal server error".
+    calls_boom = 0
+
+    def boom() -> dict[str, str]:
+        nonlocal calls_boom
+        calls_boom += 1
+        raise RuntimeError("secret db password")
+
+    with pytest.raises(ApiError) as exc_boom_first:
+        idempotent(store, "alice", "k-boom", '{"y":1}', boom)
+    assert exc_boom_first.value.status == 500
+    assert exc_boom_first.value.code == "internal"
+    assert exc_boom_first.value.message == "Internal server error"
+    assert calls_boom == 1
+
+    with pytest.raises(ApiError) as exc_boom_replay:
+        idempotent(store, "alice", "k-boom", '{"y":1}', boom)
+    assert exc_boom_replay.value.status == 500
+    assert exc_boom_replay.value.code == "internal"
+    assert exc_boom_replay.value.message == "Internal server error"
+    assert calls_boom == 1
+
+    with pytest.raises(ApiError) as exc_boom_diff:
+        idempotent(store, "alice", "k-boom", '{"y":2}', boom)
+    assert exc_boom_diff.value.status == 409
+    assert exc_boom_diff.value.code == "conflict"
+
+    # After 24h TTL expires, saved 5xx error expires and fn runs again.
+    now[0] += DEFAULT_IDEMPOTENCY_TTL_SECONDS + 1.0
+    assert idempotent(store, "alice", "k-502", '{"x":1}', lambda: {"ok": True}) == {
+        "ok": True
+    }
+
+
+def test_idempotent_async_failure_and_concurrency() -> None:
+    store = MemoryIdempotencyStore()
+
+    async def run() -> None:
+        # 4xx is released for retry.
+        calls_4xx = 0
+
+        async def fail_4xx() -> dict[str, str]:
+            nonlocal calls_4xx
+            calls_4xx += 1
+            raise ApiError(400, "invalid_request", "bad payload")
+
+        with pytest.raises(ApiError) as exc_4xx:
+            await idempotent_async(store, "alice", "ak-4xx", b'{"bad":1}', fail_4xx)
+        assert exc_4xx.value.status == 400
+        assert calls_4xx == 1
+
+        async def ok_after_4xx() -> dict[str, str]:
+            nonlocal calls_4xx
+            calls_4xx += 1
+            return {"ok": "yes"}
+
+        res = await idempotent_async(
+            store, "alice", "ak-4xx", b'{"good":1}', ok_after_4xx
+        )
+        assert res == {"ok": "yes"}
+        assert calls_4xx == 2
+
+        # 5xx and unexpected exceptions are cached and replayed.
+        calls_5xx = 0
+
+        async def fail_503() -> dict[str, str]:
+            nonlocal calls_5xx
+            calls_5xx += 1
+            raise ApiError(503, "upstream_unavailable", "Try again")
+
+        with pytest.raises(ApiError) as exc_503_1:
+            await idempotent_async(store, "alice", "ak-503", b'{"a":1}', fail_503)
+        assert exc_503_1.value.status == 503
+        with pytest.raises(ApiError) as exc_503_2:
+            await idempotent_async(store, "alice", "ak-503", b'{"a":1}', fail_503)
+        assert exc_503_2.value.status == 503
+        assert exc_503_2.value.code == "upstream_unavailable"
+        assert exc_503_2.value.message == "Try again"
+        assert calls_5xx == 1
+
+        calls_boom = 0
+
+        async def fail_boom() -> dict[str, str]:
+            nonlocal calls_boom
+            calls_boom += 1
+            raise ValueError("secret crash")
+
+        with pytest.raises(ApiError) as exc_b1:
+            await idempotent_async(store, "alice", "ak-boom", b'{"a":1}', fail_boom)
+        assert exc_b1.value.status == 500
+        assert exc_b1.value.code == "internal"
+        assert exc_b1.value.message == "Internal server error"
+
+        with pytest.raises(ApiError) as exc_b2:
+            await idempotent_async(store, "alice", "ak-boom", b'{"a":1}', fail_boom)
+        assert exc_b2.value.status == 500
+        assert exc_b2.value.code == "internal"
+        assert exc_b2.value.message == "Internal server error"
+        assert calls_boom == 1
+
+        # Concurrent in-flight request returns 409 conflict.
+        started = asyncio.Event()
+        release = asyncio.Event()
+        calls_conc = 0
+
+        async def slow_action() -> dict[str, str]:
+            nonlocal calls_conc
+            calls_conc += 1
+            started.set()
+            await release.wait()
+            return {"id": "job_1"}
+
+        first_task = asyncio.create_task(
+            idempotent_async(store, "alice", "ak-conc", b'{"x":1}', slow_action)
+        )
+        await started.wait()
+
+        with pytest.raises(ApiError) as exc_in_flight:
+            await idempotent_async(store, "alice", "ak-conc", b'{"x":1}', slow_action)
+        assert exc_in_flight.value.status == 409
+        assert exc_in_flight.value.code == "conflict"
+        assert "in progress" in exc_in_flight.value.message.lower()
+
+        with pytest.raises(ApiError) as exc_in_flight_diff:
+            await idempotent_async(store, "alice", "ak-conc", b'{"x":2}', slow_action)
+        assert exc_in_flight_diff.value.status == 409
+        assert exc_in_flight_diff.value.code == "conflict"
+
+        assert calls_conc == 1
+        release.set()
+        assert await first_task == {"id": "job_1"}
+
+        # After completion, replay returns cached value.
+        assert await idempotent_async(
+            store, "alice", "ak-conc", b'{"x":1}', slow_action
+        ) == {"id": "job_1"}
+        assert calls_conc == 1
+
+    asyncio.run(run())
+
+
+def test_idempotent_sync_concurrent_in_flight_and_v1_store_compat() -> None:
+    # Minimal v1-compatible store persisting only body_hash and json-serialized result.
+    class _LegacyJsonStore:
+        def __init__(self) -> None:
+            self._rows: dict[str, tuple[str, str]] = {}
+
+        def get(self, store_key: str) -> IdempotencyRecord | None:
+            row = self._rows.get(store_key)
+            if row is None:
+                return None
+            return IdempotencyRecord(body_hash=row[0], result=json.loads(row[1]))
+
+        def set(
+            self,
+            store_key: str,
+            record: IdempotencyRecord,
+            ttl_seconds: float | None = None,
+        ) -> None:
+            self._rows[store_key] = (record.body_hash, json.dumps(record.result))
+
+    store = _LegacyJsonStore()
+    started = threading.Event()
+    release = threading.Event()
+    results: list[dict[str, str]] = []
+
+    def slow() -> dict[str, str]:
+        started.set()
+        release.wait(timeout=5.0)
+        return {"id": "sync_1"}
+
+    t = threading.Thread(
+        target=lambda: results.append(
+            idempotent(store, "alice", "k-sync-conc", '{"a":1}', slow)
+        )
+    )
+    t.start()
+    assert started.wait(timeout=5.0)
+
+    with pytest.raises(ApiError) as exc_in_flight:
+        idempotent(store, "alice", "k-sync-conc", '{"a":1}', slow)
+    assert exc_in_flight.value.status == 409
+    assert exc_in_flight.value.code == "conflict"
+    assert "in progress" in exc_in_flight.value.message.lower()
+
+    release.set()
+    t.join(timeout=5.0)
+    assert results == [{"id": "sync_1"}]
+    assert idempotent(store, "alice", "k-sync-conc", '{"a":1}', slow) == {
+        "id": "sync_1"
+    }
+
+    # Verify 5xx and unexpected error replay via FastAPI + JSON-only v1 store.
+    app = FastAPI(docs_url=None, redoc_url=None)
+    install_error_handlers(app)
+    calls = 0
+
+    @app.post("/v1/orders")
+    async def create_order(request: Request) -> dict[str, Any]:
+        nonlocal calls
+        raw_body = await request.body()
+        key = request.headers.get("Idempotency-Key")
+
+        def _run() -> dict[str, Any]:
+            nonlocal calls
+            calls += 1
+            mode = json.loads(raw_body)["mode"]
+            if mode == "502":
+                raise ApiError(502, "upstream_unavailable", "Upstream down")
+            if mode == "crash":
+                raise RuntimeError("secret crash")
+            return {"ok": True, "calls": calls}
+
+        return idempotent(store, "alice", key, raw_body, _run)
+
+    client = TestClient(app)
+
+    r1 = client.post(
+        "/v1/orders", headers={"Idempotency-Key": "http-502"}, json={"mode": "502"}
+    )
+    assert r1.status_code == 502
+    assert r1.json() == {"error": "upstream_unavailable", "message": "Upstream down"}
+
+    r2 = client.post(
+        "/v1/orders", headers={"Idempotency-Key": "http-502"}, json={"mode": "502"}
+    )
+    assert r2.status_code == 502
+    assert r2.json() == {"error": "upstream_unavailable", "message": "Upstream down"}
+    assert calls == 1
+
+    c1 = client.post(
+        "/v1/orders", headers={"Idempotency-Key": "http-crash"}, json={"mode": "crash"}
+    )
+    assert c1.status_code == 500
+    assert c1.json() == {"error": "internal", "message": "Internal server error"}
+
+    c2 = client.post(
+        "/v1/orders", headers={"Idempotency-Key": "http-crash"}, json={"mode": "crash"}
+    )
+    assert c2.status_code == 500
+    assert c2.json() == {"error": "internal", "message": "Internal server error"}
+    assert calls == 2
 
 
 def test_customize_openapi() -> None:
