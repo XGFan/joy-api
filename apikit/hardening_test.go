@@ -135,13 +135,8 @@ func TestPendingExpiry(t *testing.T) {
 			synctest.Test(t, func(t *testing.T) {
 				var store Store = NewMemoryStore()
 				if name == "sql" {
-					db, err := sql.Open("sqlite", filepath.Join(t.TempDir(), "idempotency.db"))
-					if err != nil {
-						t.Fatal(err)
-					}
-					defer db.Close()
-					db.SetMaxOpenConns(1)
-					store, err = NewSQLStore(db, "attempts")
+					var err error
+					store, err = NewSQLStore(sqliteDB(t, 1), "attempts")
 					if err != nil {
 						t.Fatal(err)
 					}

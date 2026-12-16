@@ -78,7 +78,7 @@ func (m *mapStore) Put(_ context.Context, caller, key string, r Record) error {
 
 // sqliteDB uses WAL like the services do. With the default rollback journal,
 // a write occasionally hits SQLITE_BUSY after Do's wait limit expired, even
-// on a single connection (also seen in TestPendingExpiry before DoTx).
+// on a single connection.
 func sqliteDB(t *testing.T, conns int, pragmas ...string) *sql.DB {
 	pragmas = append([]string{"journal_mode(WAL)"}, pragmas...)
 	dsn := "file:" + filepath.Join(t.TempDir(), "idempotency.db")
