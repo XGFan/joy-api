@@ -15,4 +15,15 @@
 
 ## 现状
 
-规范已定（2026-12-16），尚未开工。
+12 个服务已全部上线（2026-12-16），进度见 [docs/rollout.md](docs/rollout.md)。
+
+## 本地测试交互式文档
+
+安装 Go、Node.js 和 npm 后，从仓库根目录运行以下命令。Playwright 会自动启动 api-docs 和本地上游，使用 18181、18182 两个端口。Woodpecker 只跑 Go 检查。
+
+```sh
+cd e2e
+npm ci
+npx playwright install --only-shell chromium
+npm test
+```

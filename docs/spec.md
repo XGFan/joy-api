@@ -156,6 +156,10 @@ OpenAPI 里的全部描述、`llms.txt`、程序面错误的 `message` 用英文
 
 涉及真钱、对外发送、高成本生成、发消息的 POST 支持 `Idempotency-Key` 请求头：24 小时内同一个 key 返回第一次的结果；同一个 key 带了不同的请求体返回 409 `conflict`。
 
+- 按调用方与 key 隔离。执行开始后，成功和失败均从完成时起保存 24 小时。5xx 重放相同的状态码和 `{error,message}`，panic 转为 500 `internal`，不向外传播。
+- 唯一例外是执行函数返回明确的 4xx 错误（`*apikit.Error` 或 `huma.StatusError`）。它表示请求被拒绝且没有副作用，释放占位，允许改正请求体后用原 key 重试。已产生副作用时不得返回这类错误。
+- 同一请求仍在执行时，apikit 最多等 10 秒，超时返回 409 `conflict` 并说明仍在处理。进行中的占位从创建时起保留 24 小时。未完成的占位到期后自动失效并清理，原 key 可用于新请求。
+
 ### 5.7 限流
 
 不要求每个服务新加限流。已有限流的，超限时返回 429 `rate_limited` 和 `Retry-After`（秒）。
@@ -184,7 +188,7 @@ OpenAPI 里的全部描述、`llms.txt`、程序面错误的 `message` 用英文
 - 代码在本仓库 `cmd/api-docs`，Go 单二进制；`/docs` 用内嵌的 RapiDoc（不走 CDN），颜色和字体用 joy-design 的变量。
 - 部署在 default 命名空间，域名 `docs.test4x.com`。
 - 域名到服务 `openapi.json` 地址的对应关系是白名单，放在 infra 的 ConfigMap；不按请求头里的域名随意抓取。
-- 在集群内抓取 `openapi.json`，缓存 60 秒；抓取失败时用上次成功的版本，一次都没成功过返回 502。
+- 在集群内抓取 `openapi.json`，缓存 60 秒。过期后后台单次刷新，期间继续使用旧值。抓取或结构校验失败后退避 30 秒，单服务从未成功过才返回 502。总索引不等待抓取，暂无文档的服务先显示域名。
 - 提供：每个服务域名下的 `/llms.txt`、`/llms-full.txt`、`/docs`；`docs.test4x.com` 的索引页和总入口 `/llms.txt`。
 - docs-lint：同一个二进制的 `lint` 子命令；`serve` 进程内每 24 小时跑一次，抓全部 `openapi.json` 检查 3.3、3.4 节，结果推到 Gatus 的 external endpoint `api_docs-lint`。也可以 `kubectl exec` 手动跑。
 

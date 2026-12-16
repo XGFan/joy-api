@@ -3,23 +3,22 @@ package render
 import (
 	"fmt"
 	"html/template"
-	"strings"
 )
 
 type Service struct{ Host, Title, Summary string }
 
 func (d Document) Service(host string) Service {
 	info := obj(d["info"])
-	return Service{host, str(info["title"]), str(info["summary"])}
+	return Service{host, singleLine(info["title"]), singleLine(info["summary"])}
 }
 
 func Index(services []Service) string {
-	var b strings.Builder
-	b.WriteString("# Joy services\n\n> Discover Joy APIs and MCP tools. Follow each service link for authentication, usage and examples.\n\n## Services\n\n")
-	for _, s := range services {
-		fmt.Fprintf(&b, "- [%s](https://%s/llms.txt): %s\n", s.Title, s.Host, s.Summary)
-	}
-	return b.String()
+	return bounded(func(b *output) {
+		b.WriteString("# Joy services\n\n> Discover Joy APIs and MCP tools. Follow each service link for authentication, usage and examples.\n\n## Services\n\n")
+		for _, s := range services {
+			fmt.Fprintf(b, "- [%s](https://%s/llms.txt): %s\n", line(s.Title), s.Host, line(s.Summary))
+		}
+	})
 }
 
 var IndexHTML = template.Must(template.New("index").Parse(`<!doctype html>

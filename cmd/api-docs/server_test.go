@@ -9,9 +9,12 @@ import (
 	"net/http/httptest"
 	"os"
 	"strings"
+	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
+
+	"github.com/XGFan/joy-api/internal/render"
 )
 
 func sample(t *testing.T) []byte {
@@ -60,18 +63,29 @@ func TestServe(t *testing.T) {
 	}
 	down.Store(true)
 	check("example.com", "/llms.txt", 502, `{"error":"upstream_unavailable"}`)
+	cache := s.specs["example.com"]
+	check("example.com", "/llms.txt", 502, "upstream_unavailable")
+	if count.Load() != 1 {
+		t.Fatal("expected backoff")
+	}
+	cache.expires = time.Time{}
 	down.Store(false)
 	check("EXAMPLE.com:443", "/llms.txt", 200, "https://example.com/docs")
 	check("example.com", "/llms-full.txt", 200, "### GET")
 	check("docs.example.com", "/", 200, "Mail")
 	check("docs.example.com", "/llms.txt", 200, "# Joy services")
-	cache := s.specs["example.com"]
 	if count.Load() != 2 || time.Until(cache.expires) < 59*time.Second {
 		t.Fatal("cache miss or incorrect TTL")
 	}
 	cache.expires = time.Now().Add(-time.Second)
 	down.Store(true)
 	check("example.com", "/llms.txt", 200, "# Mail")
+	cache.mu.Lock()
+	done := cache.refreshing
+	cache.mu.Unlock()
+	if done != nil {
+		<-done
+	}
 	if count.Load() != 3 {
 		t.Fatal("no refresh")
 	}
@@ -168,4 +182,94 @@ func TestPeriodicLint(t *testing.T) {
 	}
 	cancel()
 	<-done
+}
+
+func TestNonblockingRefresh(t *testing.T) {
+	started, release := make(chan struct{}), make(chan struct{})
+	var calls atomic.Int32
+	raw := sample(t)
+	upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if calls.Add(1) == 1 {
+			close(started)
+		}
+		<-release
+		w.Write(raw)
+	}))
+	defer upstream.Close()
+	unblock := sync.OnceFunc(func() { close(release) })
+	defer unblock()
+	s := newServer(config{"docs.example.com", []service{{"example.com", upstream.URL}}})
+	c := s.specs["example.com"]
+	returned := make(chan string, 1)
+	go func() {
+		w := httptest.NewRecorder()
+		s.ServeHTTP(w, httptest.NewRequest("GET", "https://docs.example.com/", nil))
+		returned <- w.Body.String()
+	}()
+	select {
+	case index := <-returned:
+		if !strings.Contains(index, "example.com/docs") {
+			t.Fatal(index)
+		}
+	case <-time.After(time.Second):
+		t.Fatal("cold index blocked")
+	}
+	<-started
+	c.mu.Lock()
+	c.doc = render.Document{"info": map[string]any{"title": "Previous"}}
+	done := c.refreshing
+	c.mu.Unlock()
+	for range 10 {
+		if c.get(t.Context()).Service("").Title != "Previous" {
+			t.Fatal("lost stale document")
+		}
+	}
+	unblock()
+	<-done
+	if calls.Load() != 1 || c.get(t.Context()).Service("").Title != "Mail" {
+		t.Fatal("refresh failed", calls.Load())
+	}
+}
+
+func TestInvalidRefresh(t *testing.T) {
+	for _, raw := range []string{
+		`{"openapi":"3.1.bad","info":{"title":"Mail"},"paths":{"/items":{"get":{}}}}`,
+		`{"openapi":"3.1.0","info":{"title":" "},"paths":{"/items":{"get":{}}}}`,
+		`{"openapi":"3.1.0","info":{"title":"Mail"},"paths":{}}`,
+		`{"openapi":"3.1.0","info":{"title":"Mail"},"paths":{"/items":{"get":null}}}`,
+		`{"openapi":"3.0.0","info":{},"paths":{}}`,
+		`{"openapi":"3.1.0","info":[],"paths":{}}`,
+		`{"openapi":"3.1.0","info":{},"paths":null}`,
+	} {
+		upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) { io.WriteString(w, raw) }))
+		c := &cachedSpec{endpoint: upstream.URL, doc: render.Document{"old": true}}
+		c.get(t.Context())
+		c.mu.Lock()
+		done := c.refreshing
+		c.mu.Unlock()
+		if done != nil {
+			<-done
+		}
+		upstream.Close()
+		if c.doc["old"] != true || time.Until(c.expires) < 25*time.Second {
+			t.Fatal(raw)
+		}
+	}
+}
+
+func TestDocsHeaders(t *testing.T) {
+	s := newServer(config{"docs.example.com", []service{{Host: "example.com"}}})
+	for _, path := range []string{"/docs", "/docs/", "/docs/docs.js"} {
+		w := httptest.NewRecorder()
+		s.ServeHTTP(w, httptest.NewRequest("GET", "https://example.com"+path, nil))
+		if path == "/docs/docs.js" {
+			if w.Code != 200 || !strings.Contains(w.Body.String(), "applyTheme") || !strings.Contains(w.Header().Get("Content-Type"), "javascript") {
+				t.Fatal(path)
+			}
+			continue
+		}
+		if w.Header().Get("Content-Security-Policy") != "default-src 'none'; script-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' data: https:; connect-src 'self'; font-src 'self'; base-uri 'none'; form-action 'none'; frame-ancestors 'none'" || w.Header().Get("Referrer-Policy") != "no-referrer" || w.Header().Get("X-Content-Type-Options") != "nosniff" || strings.Contains(w.Body.String(), "<script>") {
+			t.Fatal(path, w.Header())
+		}
+	}
 }

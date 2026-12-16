@@ -193,7 +193,7 @@ func TestDo(t *testing.T) {
 				t.Error(status, err)
 			}
 			run("b", "one", "other", "4")
-			if err := store.Put(t.Context(), "a", "one", Record{CreatedAt: time.Now().Add(-25 * time.Hour)}); err != nil {
+			if err := store.Put(t.Context(), "a", "one", Record{Status: 201, CreatedAt: time.Now().Add(-25 * time.Hour)}); err != nil {
 				t.Fatal(err)
 			}
 			run("a", "one", "other", "5")
@@ -246,9 +246,9 @@ func TestSharedMux(t *testing.T) {
 			o.Body.Caller = "bark:" + in.Key
 			return o, nil
 		})
-	// x-protocol 必须是非空协议名，否则照常要求 Bearer。
+	// A whitespace-only protocol name must not bypass bearer authentication.
 	huma.Register(api, huma.Operation{OperationID: "getStatus", Method: "GET", Path: "/v1/status", Summary: "Status",
-		Extensions: map[string]any{ProtocolExtension: ""}},
+		Extensions: map[string]any{ProtocolExtension: "  \t "}},
 		func(ctx context.Context, _ *struct{}) (*out, error) { return &out{}, nil })
 	for _, tc := range []struct {
 		method, path, auth string

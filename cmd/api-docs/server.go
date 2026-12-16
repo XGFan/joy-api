@@ -21,6 +21,9 @@ var rapidoc []byte
 //go:embed tokens.css
 var tokens []byte
 
+//go:embed docs.js
+var docsJS []byte
+
 //go:embed docs.html
 var docs []byte
 
@@ -50,24 +53,52 @@ func fetch(ctx context.Context, endpoint string) (render.Document, error) {
 }
 
 type cachedSpec struct {
-	mu       sync.Mutex
-	endpoint string
-	doc      render.Document
-	expires  time.Time
+	mu         sync.Mutex
+	endpoint   string
+	doc        render.Document
+	expires    time.Time
+	refreshing chan struct{}
+}
+
+func (c *cachedSpec) refresh(done chan struct{}) {
+	doc, err := fetch(context.Background(), c.endpoint)
+	usable := err == nil && doc.Usable()
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if usable {
+		c.doc = doc
+		c.expires = time.Now().Add(time.Minute)
+	} else {
+		c.expires = time.Now().Add(30 * time.Second)
+	}
+	c.refreshing = nil
+	close(done)
 }
 
 func (c *cachedSpec) get(ctx context.Context) render.Document {
+	return c.lookup(ctx, true)
+}
+
+// Only a direct request on a cold cache waits for the shared fetch.
+func (c *cachedSpec) lookup(ctx context.Context, wait bool) render.Document {
 	c.mu.Lock()
-	defer c.mu.Unlock()
-	if time.Now().Before(c.expires) {
+	if c.refreshing == nil && !time.Now().Before(c.expires) {
+		c.refreshing = make(chan struct{})
+		go c.refresh(c.refreshing)
+	}
+	doc, done := c.doc, c.refreshing
+	c.mu.Unlock()
+	if doc != nil || done == nil || !wait {
+		return doc
+	}
+	select {
+	case <-ctx.Done():
+		return nil
+	case <-done:
+		c.mu.Lock()
+		defer c.mu.Unlock()
 		return c.doc
 	}
-	doc, err := fetch(ctx, c.endpoint)
-	if err == nil && doc["openapi"] != nil && doc["info"] != nil {
-		c.doc = doc
-		c.expires = time.Now().Add(time.Minute)
-	}
-	return c.doc
 }
 
 type server struct {
@@ -120,7 +151,13 @@ func (s *server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	switch path {
 	case "/docs", "/docs/":
 		w.Header().Set("Content-Type", "text/html; charset=utf-8")
+		w.Header().Set("Content-Security-Policy", "default-src 'none'; script-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' data: https:; connect-src 'self'; font-src 'self'; base-uri 'none'; form-action 'none'; frame-ancestors 'none'")
+		w.Header().Set("X-Content-Type-Options", "nosniff")
+		w.Header().Set("Referrer-Policy", "no-referrer")
 		w.Write(docs)
+	case "/docs/docs.js":
+		w.Header().Set("Content-Type", "application/javascript; charset=utf-8")
+		w.Write(docsJS)
 	case "/docs/rapidoc-min.js":
 		w.Header().Set("Content-Type", "application/javascript; charset=utf-8")
 		w.Write(rapidoc)
@@ -144,19 +181,10 @@ func (s *server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 
 func (s *server) index(w http.ResponseWriter, r *http.Request) {
 	entries := make([]render.Service, len(s.cfg.Services))
-	var wg sync.WaitGroup
 	for i, svc := range s.cfg.Services {
-		wg.Go(func() {
-			if doc := s.specs[svc.Host].get(r.Context()); doc != nil {
-				entries[i] = doc.Service(svc.Host)
-			}
-		})
-	}
-	wg.Wait()
-	for _, entry := range entries {
-		if entry.Host == "" {
-			unavailable(w)
-			return
+		entries[i] = render.Service{Host: svc.Host, Title: svc.Host}
+		if doc := s.specs[svc.Host].lookup(r.Context(), false); doc != nil {
+			entries[i] = doc.Service(svc.Host)
 		}
 	}
 	if r.URL.Path == "/llms.txt" {

@@ -30,7 +30,7 @@ func example(media, schema object) any {
 }
 
 func (d Document) kind(s object, depth int) string {
-	if depth > 4 {
+	if depth > 64 {
 		return "any"
 	}
 	t := str(s["type"])
@@ -42,7 +42,7 @@ func (d Document) kind(s object, depth int) string {
 		return strings.Join(names, " or ")
 	}
 	if t == "array" {
-		return d.kind(d.resolve(s["items"]), depth+1) + "[]"
+		return d.kind(obj(s["items"]), depth+1) + "[]"
 	}
 	if t != "" {
 		return t
@@ -50,10 +50,10 @@ func (d Document) kind(s object, depth int) string {
 	if s["properties"] != nil {
 		return "object"
 	}
-	for _, key := range []string{"oneOf", "anyOf", "allOf"} {
+	for _, key := range []string{"oneOf", "anyOf"} {
 		var variants []string
 		for _, v := range array(s[key]) {
-			variants = append(variants, d.kind(d.resolve(v), depth+1))
+			variants = append(variants, d.kind(obj(v), depth+1))
 		}
 		if len(variants) > 0 {
 			return strings.Join(variants, " or ")
@@ -62,32 +62,36 @@ func (d Document) kind(s object, depth int) string {
 	return "any"
 }
 
-func (d Document) table(b *strings.Builder, s object) {
+func (d Document) table(b *output, s object) {
 	b.WriteString("| Field | Type | Description |\n|---|---|---|\n")
+	if desc := describe("", s); desc != "" && len(obj(s["properties"])) > 0 {
+		fmt.Fprintf(b, "| `$` | %s | %s |\n", cell(d.kind(s, 0)), desc)
+	}
 	if !d.fields(b, s, "", 0) {
 		fmt.Fprintf(b, "| `$` | %s | %s |\n", cell(d.kind(s, 0)), describe("", s))
 	}
 }
 
-func (d Document) fields(b *strings.Builder, s object, prefix string, depth int) bool {
-	if depth > 2 {
+func (d Document) fields(b *output, s object, prefix string, depth int) bool {
+	if depth > 64 {
 		return false
 	}
 	if depth == 0 && s["items"] != nil {
-		s = d.resolve(s["items"])
+		s = obj(s["items"])
 		prefix = "[]."
 	}
 	props := obj(s["properties"])
+	required, _ := s["required"].(requiredNames)
 	for _, key := range keys(props) {
-		field := d.resolve(props[key])
+		field := obj(props[key])
 		name := prefix + key
 		desc := describe("", field)
-		if slices.Contains(array(s["required"]), any(key)) {
+		if required[key] {
 			desc = strings.TrimSpace("Required. " + desc)
 		}
-		fmt.Fprintf(b, "| `%s` | %s | %s |\n", cell(name), cell(d.kind(field, 0)), desc)
+		fmt.Fprintf(b, "| `%s` | %s | %s |\n", cell(strings.ReplaceAll(name, "`", "&#96;")), cell(d.kind(field, 0)), desc)
 		if field["items"] != nil {
-			field = d.resolve(field["items"])
+			field = obj(field["items"])
 			name += "[]"
 		}
 		d.fields(b, field, name+".", depth+1)
@@ -96,15 +100,15 @@ func (d Document) fields(b *strings.Builder, s object, prefix string, depth int)
 }
 
 func (d Document) sample(media, s object, depth int) any {
-	if depth > 3 {
+	if depth > 64 {
 		return nil
 	}
 	if v := example(media, s); v != nil {
 		return v
 	}
-	for _, key := range []string{"oneOf", "anyOf", "allOf"} {
+	for _, key := range []string{"oneOf", "anyOf"} {
 		for _, v := range array(s[key]) {
-			if child := d.resolve(v); child["type"] != "null" {
+			if child := obj(v); child["type"] != "null" {
 				return d.sample(nil, child, depth+1)
 			}
 		}
@@ -113,12 +117,12 @@ func (d Document) sample(media, s object, depth int) any {
 		return nil
 	}
 	if s["items"] != nil {
-		return []any{d.sample(nil, d.resolve(s["items"]), depth+1)}
+		return []any{d.sample(nil, obj(s["items"]), depth+1)}
 	}
 	if props := obj(s["properties"]); props != nil || s["type"] == "object" {
 		result := object{}
 		for _, key := range keys(props) {
-			result[key] = d.sample(nil, d.resolve(props[key]), depth+1)
+			result[key] = d.sample(nil, obj(props[key]), depth+1)
 		}
 		return result
 	}
@@ -127,6 +131,9 @@ func (d Document) sample(media, s object, depth int) any {
 	case "integer", "number":
 		if min, ok := s["minimum"]; ok {
 			return min
+		}
+		if max, ok := number(s["maximum"]); ok && max < 0 {
+			return max
 		}
 		return 0
 	case "boolean":

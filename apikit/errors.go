@@ -1,10 +1,15 @@
 package apikit
 
 import (
+	"bytes"
+	"encoding/json"
+	"errors"
+	"io"
 	"strings"
 	"sync"
 
 	"github.com/danielgtaylor/huma/v2"
+	"github.com/danielgtaylor/huma/v2/adapters/humago"
 )
 
 type Error struct {
@@ -66,4 +71,104 @@ func Install() {
 			return newError(status, msg, errs...)
 		}
 	})
+}
+
+func isStatusError(err error) bool {
+	var se huma.StatusError
+	return errors.As(err, &se)
+}
+
+func internalError() *Error { return &Error{500, "internal", "Internal server error"} }
+
+func normalize(err error) *Error {
+	var se huma.StatusError
+	if errors.As(err, &se) {
+		if e, ok := se.(*Error); ok {
+			return e
+		}
+		return &Error{se.GetStatus(), errorCode(se.GetStatus()), se.Error()}
+	}
+	return internalError()
+}
+
+// Huma commits the status before marshaling. Stage only transformed bodies,
+// leaving streams and raw byte responses on the original writer.
+type embeddedContext = huma.Context
+type stagedResponse struct {
+	embeddedContext
+	encoding bool
+	failure  *Error
+	status   int
+	buf      bytes.Buffer
+}
+type responseKey struct{}
+
+func (s *stagedResponse) Unwrap() huma.Context { return s.embeddedContext }
+func (s *stagedResponse) Status() int {
+	if s.encoding {
+		return s.status
+	}
+	return s.embeddedContext.Status()
+}
+
+func (s *stagedResponse) SetStatus(status int) {
+	if !s.encoding {
+		s.embeddedContext.SetStatus(status)
+		return
+	}
+	s.status = status
+}
+
+func (s *stagedResponse) BodyWriter() io.Writer {
+	if !s.encoding {
+		return s.embeddedContext.BodyWriter()
+	}
+	return &s.buf
+}
+
+func stageBody(ctx huma.Context, _ string, v any) (any, error) {
+	if s, ok := ctx.Context().Value(responseKey{}).(*stagedResponse); ok {
+		s.encoding = true
+		if e, ok := v.(huma.StatusError); ok {
+			ctx.SetHeader("Content-Type", "application/json")
+			s.failure = normalize(e)
+			return s.failure, nil
+		}
+	}
+	return v, nil
+}
+
+func stageResponse(ctx huma.Context, next func(huma.Context)) {
+	if isProtocol(ctx.Operation()) {
+		next(ctx)
+		return
+	}
+	s := &stagedResponse{embeddedContext: ctx}
+	defer func() {
+		p := recover()
+		if !s.encoding {
+			if p != nil {
+				panic(p)
+			}
+			return
+		}
+		// A StatusError may have requested an incompatible format via
+		// ContentTypeFilter. Its status and error envelope still take priority.
+		if s.failure != nil || p != nil {
+			if s.failure == nil {
+				s.failure = internalError()
+			}
+			_, w := humago.Unwrap(ctx)
+			w.Header().Del("Content-Length")
+			ctx.SetHeader("Content-Type", "application/json")
+			ctx.SetStatus(s.failure.Status)
+			_ = json.NewEncoder(ctx.BodyWriter()).Encode(s.failure)
+			return
+		}
+		ctx.SetStatus(s.status)
+		if s.buf.Len() != 0 {
+			_, _ = ctx.BodyWriter().Write(s.buf.Bytes())
+		}
+	}()
+	next(huma.WithValue(s, responseKey{}, s))
 }

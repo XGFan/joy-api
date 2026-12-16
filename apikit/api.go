@@ -40,7 +40,7 @@ var NoAuth = []map[string][]string{{}}
 
 func isProtocol(op *huma.Operation) bool {
 	name, _ := op.Extensions[ProtocolExtension].(string)
-	return name != ""
+	return strings.TrimSpace(name) != ""
 }
 
 type callerKey struct{}
@@ -54,6 +54,8 @@ func NewProgramAPI(opts Options) (huma.API, http.Handler) {
 	Install()
 	cfg := huma.DefaultConfig(opts.Title, "1")
 	cfg.CreateHooks = nil
+	cfg.Transformers = []huma.Transformer{stageBody}
+	cfg.OpenAPIPath = ""
 	cfg.DocsPath = ""
 	cfg.SchemasPath = ""
 	// Huma v2.41 has no dedicated Info.Summary field.
@@ -76,6 +78,7 @@ func NewProgramAPI(opts Options) (huma.API, http.Handler) {
 		mux = http.NewServeMux()
 	}
 	api := humago.New(mux, cfg)
+	api.UseMiddleware(stageResponse)
 	logger := opts.Logger
 	if logger == nil {
 		logger = slog.Default()
@@ -107,17 +110,25 @@ func NewProgramAPI(opts Options) (huma.API, http.Handler) {
 		logger.InfoContext(ctx.Context(), "Program request", "caller", name, "operationId", ctx.Operation().OperationID, "method", ctx.Method(), "path", ctx.URL().Path)
 		next(huma.WithValue(ctx, callerKey{}, name))
 	})
-	// Huma v2.41 lazily initializes its spec cache without synchronization.
-	var specMu sync.Mutex
+	// Register directly on the mux so callers serving it themselves also
+	// share a single immutable snapshot taken after operation registration.
+	spec := sync.OnceValues(func() ([]byte, error) { return json.Marshal(api.OpenAPI()) })
+	mux.HandleFunc("GET /openapi.json", func(w http.ResponseWriter, r *http.Request) {
+		data, err := spec()
+		if err != nil {
+			w.Header().Set("Content-Type", "application/json")
+			w.WriteHeader(500)
+			_ = json.NewEncoder(w).Encode(internalError())
+			return
+		}
+		w.Header().Set("Content-Type", "application/openapi+json")
+		w.Header().Set("Content-Length", strconv.Itoa(len(data)))
+		if r.Method != http.MethodHead {
+			_, _ = w.Write(data)
+		}
+	})
 	if opts.Mux != nil {
-		return api, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-			// Huma also serves /openapi.yaml and /openapi-3.0.* from the same cache.
-			if strings.HasPrefix(r.URL.Path, "/openapi") {
-				specMu.Lock()
-				defer specMu.Unlock()
-			}
-			mux.ServeHTTP(w, r)
-		})
+		return api, mux
 	}
 	return api, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		// Reject ServeMux redirects and Huma's additional spec formats.
@@ -130,10 +141,6 @@ func NewProgramAPI(opts Options) (huma.API, http.Handler) {
 			w.WriteHeader(404)
 			_ = json.NewEncoder(w).Encode(Error{404, "not_found", "Not found"})
 			return
-		}
-		if pattern == "GET /openapi.json" {
-			specMu.Lock()
-			defer specMu.Unlock()
 		}
 		mux.ServeHTTP(w, r)
 	})

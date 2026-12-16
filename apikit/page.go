@@ -1,6 +1,7 @@
 package apikit
 
 import (
+	"bytes"
 	"encoding/base64"
 	"encoding/json"
 )
@@ -26,7 +27,9 @@ func EncodeCursor(v any) string {
 
 func DecodeCursor(s string, v any) error {
 	raw, err := base64.RawURLEncoding.Strict().DecodeString(s)
-	if err != nil || json.Unmarshal(raw, v) != nil {
+	dec := json.NewDecoder(bytes.NewReader(raw))
+	dec.DisallowUnknownFields()
+	if err != nil || bytes.Equal(bytes.TrimSpace(raw), []byte("null")) || !json.Valid(raw) || dec.Decode(v) != nil {
 		return Err(422, "invalid_request", "Invalid cursor")
 	}
 	return nil

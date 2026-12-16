@@ -4,6 +4,7 @@ package render
 import (
 	"iter"
 	"maps"
+	"regexp"
 	"slices"
 	"strconv"
 	"strings"
@@ -21,8 +22,43 @@ func array(v any) []any { a, _ := v.([]any); return a }
 
 func keys(m object) []string { return slices.Sorted(maps.Keys(m)) }
 
+var version31 = regexp.MustCompile(`^3\.1\.[0-9]+$`)
+var methods = []string{"get", "post", "put", "patch", "delete", "head", "options", "trace"}
+
+func (d Document) validVersion() bool {
+	version, _ := d["openapi"].(string)
+	return version31.MatchString(version)
+}
+
+// Usable checks the minimum needed to replace a cached document. Lint
+// reports more detailed quality issues independently.
+func (d Document) Usable() bool {
+	paths := obj(d["paths"])
+	if !d.validVersion() || str(obj(d["info"])["title"]) == "" || paths == nil {
+		return false
+	}
+	if obj(d["x-mcp"]) != nil {
+		return true
+	}
+	for path, v := range paths {
+		if !strings.HasPrefix(path, "/") {
+			continue
+		}
+		item := d.resolve(v)
+		for _, method := range methods {
+			if obj(item[method]) != nil {
+				return true
+			}
+		}
+	}
+	return false
+}
+
+func (d Document) resolve(v any) object { return d.resolveFor(v, nil) }
+
 // Resolve local JSON pointers only. Preserve siblings and stop on cycles.
-func (d Document) resolve(v any) object {
+func (d Document) resolveFor(v any, b *output) object {
+	b.visit()
 	m := obj(v)
 	if m["$ref"] == nil {
 		return m
@@ -32,6 +68,7 @@ func (d Document) resolve(v any) object {
 	for m != nil {
 		for k, value := range m {
 			if _, ok := merged[k]; !ok && k != "$ref" {
+				b.visit()
 				merged[k] = value
 			}
 		}
@@ -40,22 +77,30 @@ func (d Document) resolve(v any) object {
 			break
 		}
 		seen[ref] = true
-		var cur any = object(d)
-		for part := range strings.SplitSeq(ref[2:], "/") {
-			key := strings.ReplaceAll(strings.ReplaceAll(part, "~1", "/"), "~0", "~")
-			if list, ok := cur.([]any); ok {
-				i, err := strconv.Atoi(key)
-				if err != nil || i < 0 || i >= len(list) {
-					return merged
-				}
-				cur = list[i]
-			} else {
-				cur = obj(cur)[key]
-			}
-		}
-		m = obj(cur)
+		b.visit()
+		m = d.pointer(ref)
 	}
 	return merged
+}
+
+func (d Document) pointer(ref string) object {
+	if !strings.HasPrefix(ref, "#/") {
+		return nil
+	}
+	var cur any = object(d)
+	for part := range strings.SplitSeq(ref[2:], "/") {
+		key := strings.ReplaceAll(strings.ReplaceAll(part, "~1", "/"), "~0", "~")
+		if list, ok := cur.([]any); ok {
+			i, err := strconv.Atoi(key)
+			if err != nil || i < 0 || i >= len(list) {
+				return nil
+			}
+			cur = list[i]
+		} else {
+			cur = obj(cur)[key]
+		}
+	}
+	return obj(cur)
 }
 
 type operation struct {
@@ -64,20 +109,21 @@ type operation struct {
 	parameters   []object
 }
 
-func (d Document) operations() iter.Seq[operation] {
+func (d Document) operations(b *output) iter.Seq[operation] {
 	return func(yield func(operation) bool) {
 		paths := obj(d["paths"])
 		for _, path := range keys(paths) {
-			item := d.resolve(paths[path])
-			for _, method := range []string{"get", "post", "put", "patch", "delete", "head", "options", "trace"} {
+			item := d.resolveFor(paths[path], b)
+			for _, method := range methods {
 				if _, ok := item[method]; !ok {
 					continue
 				}
+				b.visit()
 				op := operation{method: strings.ToUpper(method), path: path, data: obj(item[method])}
 				positions := map[[2]string]int{}
 				for _, source := range []object{item, op.data} {
 					for _, param := range array(source["parameters"]) {
-						p := d.resolve(param)
+						p := d.resolveFor(param, b)
 						id := [2]string{str(p["name"]), str(p["in"])}
 						if i, ok := positions[id]; ok {
 							op.parameters[i] = p
@@ -97,8 +143,8 @@ func (d Document) operations() iter.Seq[operation] {
 
 func (d Document) content(v any) object { return obj(d.resolve(v)["content"]) }
 
-func (d Document) media(v any) (string, object) {
-	content := d.content(v)
+func selectMedia(v object) (string, object) {
+	content := obj(v["content"])
 	if json := obj(content["application/json"]); json != nil {
 		return "application/json", json
 	}

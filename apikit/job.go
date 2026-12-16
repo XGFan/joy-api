@@ -34,5 +34,5 @@ type AcceptedBody struct {
 
 // NewAccepted creates a polling response. Set the Huma operation's DefaultStatus to 202.
 func NewAccepted(id string, status JobStatus, pollURL string, retryAfter int) *Accepted {
-	return &Accepted{202, retryAfter, AcceptedBody{id, status, pollURL}}
+	return &Accepted{202, max(0, retryAfter), AcceptedBody{id, status, pollURL}}
 }

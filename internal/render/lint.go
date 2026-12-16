@@ -8,6 +8,8 @@ import (
 	"strings"
 )
 
+var placeholder = regexp.MustCompile(`\{([^{}]+)\}`)
+
 var heading = regexp.MustCompile(`(?m)^[ \t]*#{1,6}([ \t]+|$)`)
 
 var camel = regexp.MustCompile(`^([a-z]+)([A-Z][a-zA-Z0-9]*)?$`)
@@ -41,7 +43,7 @@ func validURL(s string) bool {
 func (d Document) Lint() []string {
 	var issues []string
 	issue := func(s string) { issues = append(issues, s) }
-	if !strings.HasPrefix(str(d["openapi"]), "3.1.") {
+	if !d.validVersion() {
 		issue("openapi must be 3.1.x")
 	}
 	info := obj(d["info"])
@@ -83,13 +85,14 @@ func (d Document) Lint() []string {
 	if obj(d["paths"]) == nil {
 		issue("paths must be an object")
 	}
-	for _, key := range []string{"x-danger", "x-cost"} {
+	for _, key := range []string{"x-danger", "x-cost", "x-protocol"} {
 		if _, ok := d[key]; ok {
 			issue(key + " belongs on an operation")
 		}
 	}
+	d.checkRefs(object(d), issue)
 	ids := map[string]bool{}
-	for op := range d.operations() {
+	for op := range d.operations(nil) {
 		m := op.data
 		report := func(s string) { issue(op.method + " " + op.path + ": " + s) }
 		id := str(m["operationId"])
@@ -111,29 +114,45 @@ func (d Document) Lint() []string {
 				report(key + " belongs at the document root")
 			}
 		}
+		pathParams := map[string]bool{}
 		for _, p := range op.parameters {
+			if p["in"] == "path" {
+				pathParams[str(p["name"])] = true
+			}
 			if !d.hasSchema(p) && !d.schemas(d.content(p), false) {
 				report("missing parameter schema for " + str(p["name"]))
+			}
+		}
+		for _, match := range placeholder.FindAllStringSubmatch(op.path, -1) {
+			if !pathParams[match[1]] {
+				report("missing path parameter for " + match[0])
 			}
 		}
 		if body, ok := m["requestBody"]; ok && !d.schemas(d.content(body), false) {
 			report("missing requestBody schema")
 		}
 		responses := obj(m["responses"])
-		success, errorRef := false, false
+		success, clientError := false, false
+		requireError := joy && str(m["x-protocol"]) == ""
 		for _, code := range keys(responses) {
 			content := d.content(responses[code])
 			if status(code, '2') {
 				success = true
-				if code != "204" && !d.schemas(content, true) {
+				if code != "204" && (op.method != "HEAD" || len(content) > 0) && !d.schemas(content, true) {
 					report("missing " + code + " response schema")
 				}
 			}
+			if (status(code, '5') || code == "default") && !d.schemas(content, false) {
+				report("missing " + code + " response schema")
+			}
 			if status(code, '4') {
-				for _, media := range content {
-					if obj(obj(media)["schema"])["$ref"] == "#/components/schemas/Error" && d.hasSchema(obj(media)) {
-						errorRef = true
-					}
+				clientError = true
+				if !d.schemas(content, false) {
+					report("missing " + code + " response schema (4xx)")
+				}
+				media := obj(content["application/json"])
+				if requireError && (obj(media["schema"])["$ref"] != "#/components/schemas/Error" || !d.hasSchema(media)) {
+					report(code + " (4xx) application/json must reference Error")
 				}
 			}
 		}
@@ -143,7 +162,7 @@ func (d Document) Lint() []string {
 		if p, ok := m["x-protocol"]; ok && str(p) == "" {
 			report("x-protocol must name the protocol")
 		}
-		if _, protocol := m["x-protocol"]; joy && !errorRef && !protocol {
+		if requireError && !clientError {
 			report("missing 4xx response referencing Error")
 		}
 	}
@@ -155,7 +174,7 @@ func (d Document) Lint() []string {
 
 func (d Document) hasSchema(media object) bool {
 	s := obj(media["schema"])
-	return s != nil && (s["$ref"] == nil || len(d.resolve(s)) > 0)
+	return s != nil && (s["$ref"] == nil || d.pointer(str(s["$ref"])) != nil)
 }
 
 func (d Document) schemas(content object, allowStream bool) bool {
@@ -168,4 +187,26 @@ func (d Document) schemas(content object, allowStream bool) bool {
 		}
 	}
 	return len(content) > 0
+}
+
+// Check the reference itself, independently of descriptive siblings.
+func (d Document) checkRefs(v any, issue func(string)) {
+	switch m := v.(type) {
+	case object:
+		for _, k := range keys(m) {
+			if k == "$ref" {
+				if ref := str(m[k]); strings.HasPrefix(ref, "#/") && d.pointer(ref) == nil {
+					issue("unresolved $ref " + ref)
+				}
+				continue
+			}
+			if k != "example" && k != "default" && k != "enum" {
+				d.checkRefs(m[k], issue)
+			}
+		}
+	case []any:
+		for _, item := range m {
+			d.checkRefs(item, issue)
+		}
+	}
 }
