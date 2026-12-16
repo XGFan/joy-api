@@ -34,8 +34,14 @@ type storedRecord struct {
 }
 
 // Store persists idempotency records. A Store with only Get and Put must
-// keep BodyHash as given: failure records carry an "error:" prefix, so it
-// can be longer than a 64-character hex digest.
+// keep BodyHash and CreatedAt as given: failure records carry an "error:"
+// prefix, so BodyHash can be longer than a 64-character hex digest.
+//
+// Do puts a pending record (Status 0) before it runs the operation and
+// replaces it with the result. A pending record older than 24 hours reads
+// as absent. Put must replace a record atomically, and a failed Put must
+// leave the previous record in place. Such a store, like MemoryStore, runs
+// an operation once per process only; across processes use one SQLStore table.
 type Store interface {
 	Get(ctx context.Context, caller, key string) (Record, bool, error)
 	Put(ctx context.Context, caller, key string, r Record) error
@@ -214,38 +220,72 @@ func (m *MemoryStore) finish(_ context.Context, caller, key string, owner Record
 	return nil
 }
 
-func (s *SQLStore) reserve(ctx context.Context, caller, key string, r Record) (bool, error) {
+// cleanup deletes a batch of expired records at most once a minute.
+func (s *SQLStore) cleanup(ctx context.Context) error {
 	now := time.Now()
-	cutoff := now.Add(-retention).UnixNano()
 	if next := s.nextCleanup.Load(); next <= now.UnixNano() && s.nextCleanup.CompareAndSwap(next, now.Add(time.Minute).UnixNano()) {
 		_, err := s.db.ExecContext(ctx, `DELETE FROM `+s.table+` WHERE created_at<=$1 AND (caller,request_key) IN
- (SELECT caller,request_key FROM `+s.table+` WHERE created_at<=$1 ORDER BY created_at LIMIT 500)`, cutoff)
-		if err != nil {
-			return false, err
-		}
+ (SELECT caller,request_key FROM `+s.table+` WHERE created_at<=$1 ORDER BY created_at LIMIT 500)`, now.Add(-retention).UnixNano())
+		return err
 	}
-	// Keep cancellation during the insert from leaving an autocommitted
-	// reservation. Once Commit succeeds the caller must execute the operation.
-	tx, err := s.db.BeginTx(ctx, nil)
-	if err != nil {
+	return nil
+}
+
+func (s *SQLStore) reserve(ctx context.Context, caller, key string, r Record) (bool, error) {
+	if err := s.cleanup(ctx); err != nil {
 		return false, err
 	}
-	defer tx.Rollback()
-	result, err := tx.ExecContext(ctx, `INSERT INTO `+s.table+` (caller,request_key,body_hash,status,response,created_at)
+	cutoff := time.Now().Add(-retention).UnixNano()
+	// Keep cancellation during the insert from leaving an autocommitted
+	// reservation. Once Commit succeeds the caller must execute the operation.
+	err := s.withTx(ctx, func(tx *sql.Tx) error {
+		result, err := tx.ExecContext(ctx, `INSERT INTO `+s.table+` (caller,request_key,body_hash,status,response,created_at)
  VALUES ($1,$2,$3,0,$4,$5) ON CONFLICT (caller,request_key) DO UPDATE SET
  is_error=FALSE,body_hash=excluded.body_hash,status=0,response=excluded.response,created_at=excluded.created_at
  WHERE `+s.table+`.created_at<=$6`, caller, key, r.BodyHash, string(r.Response), r.CreatedAt.UnixNano(), cutoff)
-	if err != nil {
-		return false, err
+		if err != nil {
+			return err
+		}
+		n, err := result.RowsAffected()
+		if err == nil && n != 1 {
+			err = errTaken
+		}
+		return err
+	})
+	if errors.Is(err, errTaken) {
+		return false, nil
 	}
-	n, err := result.RowsAffected()
-	if err != nil || n != 1 {
-		return false, err
+	return err == nil, err
+}
+
+var errTaken = errors.New("idempotency key taken")
+
+// withTx commits only when fn returns nil. SQLite keeps a transaction open
+// when COMMIT fails (a deferred constraint, SQLITE_BUSY), while database/sql
+// would hand the connection on with it; end it before releasing the
+// connection, or every later statement on it runs inside that transaction.
+func (s *SQLStore) withTx(ctx context.Context, fn func(*sql.Tx) error) error {
+	conn, err := s.db.Conn(ctx)
+	if err != nil {
+		return err
+	}
+	defer conn.Close()
+	tx, err := conn.BeginTx(ctx, nil)
+	if err != nil {
+		return err
+	}
+	defer tx.Rollback()
+	if err := fn(tx); err != nil {
+		return err
 	}
 	if err := tx.Commit(); err != nil {
-		return false, err
+		_, _ = conn.ExecContext(context.WithoutCancel(ctx), "ROLLBACK")
+		if ctxErr := ctx.Err(); ctxErr != nil {
+			return ctxErr
+		}
+		return err
 	}
-	return true, nil
+	return nil
 }
 
 func (s *SQLStore) finish(ctx context.Context, caller, key string, owner Record, r *storedRecord) error {
@@ -315,14 +355,50 @@ func acquire(ctx context.Context, store Store, id identity, hash string) (func()
 // are always hex, so this tag cannot collide with a legacy business response.
 const errorHashPrefix = "error:"
 
+// Get/Put-only stores cannot delete. Releasing a reservation puts a pending
+// record that expired long ago, which reads as absent.
+var released = time.Unix(0, 0).UTC()
+
 func readRecord(ctx context.Context, store Store, caller, key string) (storedRecord, bool, error) {
 	if rs, ok := store.(reservations); ok {
 		return rs.read(ctx, caller, key)
 	}
 	r, ok, err := store.Get(ctx, caller, key)
+	if ok && r.Status == 0 && time.Since(r.CreatedAt) >= retention {
+		return storedRecord{}, false, err
+	}
 	var marked bool
 	r.BodyHash, marked = strings.CutPrefix(r.BodyHash, errorHashPrefix)
 	return storedRecord{r, marked}, ok, err
+}
+
+// lookup reports done with the outcome to return when (caller, key) already
+// has a record: a replay, a body mismatch, or a wait that ran out while the
+// record stayed pending. It returns done=false once no record exists.
+func lookup(wait context.Context, store Store, caller, key, hash string) (done bool, status int, resp any, err error) {
+	for {
+		old, ok, err := readRecord(wait, store, caller, key)
+		if err == nil {
+			err = wait.Err()
+		}
+		if err != nil {
+			status, resp, err = waitFailure(wait, err)
+			return true, status, resp, err
+		}
+		if !ok {
+			return false, 0, nil, nil
+		}
+		if old.BodyHash != hash || old.Status != 0 {
+			status, resp, err = replay(old, hash)
+			return true, status, resp, err
+		}
+		select {
+		case <-wait.Done():
+			status, resp, err = waitFailure(wait, wait.Err())
+			return true, status, resp, err
+		case <-time.After(100 * time.Millisecond):
+		}
+	}
 }
 
 var errWaitLimit = errors.New("idempotency wait limit reached")
@@ -373,8 +449,25 @@ func execute(ctx context.Context, fn func() (int, any, error)) (status int, resp
 	return 500, nil, internalError(), nil, nil
 }
 
+// replay returns a completed record, or 409 when the body differs.
+func replay(old storedRecord, hash string) (int, any, error) {
+	if old.BodyHash != hash {
+		return 409, nil, mismatch()
+	}
+	if old.isError {
+		e := &Error{Status: old.Status}
+		if err := json.Unmarshal(old.Response, e); err != nil {
+			return 500, nil, internalError()
+		}
+		return old.Status, nil, e
+	}
+	return old.Status, old.Response, nil
+}
+
 // Do returns the original value on execution and json.RawMessage on replay.
 // Only rejected requests (4xx StatusErrors) release their key for a retry.
+// If the result cannot be stored, the reservation stays until it expires:
+// retries get 409 instead of running the operation again.
 func Do(ctx context.Context, store Store, caller, key string, body []byte, fn func() (int, any, error)) (int, any, error) {
 	if key == "" {
 		return unkeyed(ctx, fn)
@@ -389,39 +482,18 @@ func Do(ctx context.Context, store Store, caller, key string, body []byte, fn fu
 	defer release()
 	rs, _ := store.(reservations)
 	for {
-		old, ok, err := readRecord(wait, store, caller, key)
-		if err != nil {
-			return waitFailure(wait, err)
-		}
-		if err := wait.Err(); err != nil {
-			return waitFailure(wait, err)
-		}
-		if ok {
-			if old.BodyHash != owner.BodyHash {
-				return 409, nil, mismatch()
-			}
-			if old.Status != 0 {
-				if old.isError {
-					e := &Error{Status: old.Status}
-					if err := json.Unmarshal(old.Response, e); err != nil {
-						return 500, nil, internalError()
-					}
-					return old.Status, nil, e
-				}
-				return old.Status, old.Response, nil
-			}
-			select {
-			case <-wait.Done():
-				return waitFailure(wait, wait.Err())
-			case <-time.After(100 * time.Millisecond):
-			}
-			continue
-		}
-		if rs == nil {
-			break
+		if done, status, resp, err := lookup(wait, store, caller, key, owner.BodyHash); done {
+			return status, resp, err
 		}
 		owner.CreatedAt = time.Now().UTC()
 		owner.Response, _ = json.Marshal(rand.Text())
+		if rs == nil {
+			// Not atomic across processes; the flight gate covers this one.
+			if err := store.Put(wait, caller, key, owner); err != nil {
+				return waitFailure(wait, err)
+			}
+			break
+		}
 		reserved, err := rs.reserve(wait, caller, key, owner)
 		// A successful reservation wins the deadline race. Always run and
 		// finalize it, using a separate persistence context below.
@@ -446,11 +518,15 @@ func Do(ctx context.Context, store Store, caller, key string, body []byte, fn fu
 	defer cancel()
 	if rs != nil {
 		err = rs.finish(persist, caller, key, owner, result)
-	} else if result != nil {
-		if result.isError {
-			result.BodyHash = errorHashPrefix + result.BodyHash
+	} else {
+		r := Record{BodyHash: owner.BodyHash, CreatedAt: released}
+		if result != nil {
+			r = result.Record
+			if result.isError {
+				r.BodyHash = errorHashPrefix + r.BodyHash
+			}
 		}
-		err = store.Put(persist, caller, key, result.Record)
+		err = store.Put(persist, caller, key, r)
 	}
 	if err != nil {
 		return 0, nil, err
@@ -462,6 +538,105 @@ func Do(ctx context.Context, store Store, caller, key string, body []byte, fn fu
 		return status, nil, failure
 	}
 	return status, resp, nil
+}
+
+// DoTx is Do for operations whose only side effects are writes to the
+// store's own database: fn runs in a transaction that also stores the result,
+// so both commit or neither does. A failure rolls everything back and keeps
+// nothing, so unlike Do a retry with the same key runs fn again; a 5xx status
+// returned without an error is a result and is kept.
+//
+// fn must use only tx: with SetMaxOpenConns(1), any other query on the same
+// database waits for this transaction forever. Start external side effects
+// (notifications, paid calls, workers) only after DoTx returns. The 10-second
+// wait covers the flight gate and the lookup, not fn or the commit.
+//
+// Across processes sharing the table, fn can run in both, but only one
+// transaction commits; the other rolls back and replays the stored result.
+// A result this call did not commit is always a json.RawMessage, even when
+// fn ran: act only on a result of another type, and release anything fn
+// acquired otherwise.
+func DoTx(ctx context.Context, store *SQLStore, caller, key string, body []byte, fn func(tx *sql.Tx) (int, any, error)) (int, any, error) {
+	if key == "" {
+		return store.inTx(ctx, func(tx *sql.Tx) (int, any, error) { return unkeyed(ctx, func() (int, any, error) { return fn(tx) }) })
+	}
+	hash := fmt.Sprintf("%x", sha256.Sum256(body))
+	wait, cancelWait := context.WithTimeoutCause(ctx, 10*time.Second, errWaitLimit)
+	defer cancelWait()
+	release, err := acquire(wait, store, identity{caller, key}, hash)
+	if err != nil {
+		return waitFailure(wait, err)
+	}
+	defer release()
+	if done, status, resp, err := lookup(wait, store, caller, key, hash); done {
+		return status, resp, err
+	}
+	cancelWait()
+	if err := store.cleanup(ctx); err != nil {
+		return 0, nil, err
+	}
+
+	status, resp, err := store.inTx(ctx, func(tx *sql.Tx) (int, any, error) {
+		status, resp, failure, raw, rejection := execute(ctx, func() (int, any, error) { return fn(tx) })
+		if rejection != nil {
+			return status, nil, rejection
+		}
+		if failure != nil {
+			return status, nil, failure
+		}
+		saved, err := store.save(ctx, tx, caller, key, Record{hash, status, raw, time.Now().UTC()})
+		if err == nil && !saved {
+			err = errLostRace
+		}
+		if err != nil {
+			return 0, nil, err
+		}
+		return status, resp, nil
+	})
+	if err == nil {
+		return status, resp, nil
+	}
+	// Another process may have committed this key meanwhile, which can also
+	// make fn or the save fail. Its result wins over the local failure.
+	if old, ok, rerr := store.read(ctx, caller, key); rerr == nil && ok && (old.Status != 0 || old.BodyHash != hash) {
+		return replay(old, hash)
+	}
+	if errors.Is(err, errLostRace) {
+		return 409, nil, pending()
+	}
+	return status, resp, err
+}
+
+var errLostRace = errors.New("idempotency key committed by another transaction")
+
+// inTx is withTx for an operation's outcome; a failed COMMIT discards it.
+func (s *SQLStore) inTx(ctx context.Context, fn func(*sql.Tx) (int, any, error)) (int, any, error) {
+	var status int
+	var resp any
+	var failed bool
+	err := s.withTx(ctx, func(tx *sql.Tx) error {
+		var err error
+		status, resp, err = fn(tx)
+		failed = err != nil
+		return err
+	})
+	if err != nil && !failed {
+		return 0, nil, err
+	}
+	return status, resp, err
+}
+
+// save stores a completed result unless a live record already holds the key.
+func (s *SQLStore) save(ctx context.Context, tx *sql.Tx, caller, key string, r Record) (bool, error) {
+	result, err := tx.ExecContext(ctx, `INSERT INTO `+s.table+` (caller,request_key,body_hash,status,response,created_at)
+ VALUES ($1,$2,$3,$4,$5,$6) ON CONFLICT (caller,request_key) DO UPDATE SET
+ is_error=FALSE,body_hash=excluded.body_hash,status=excluded.status,response=excluded.response,created_at=excluded.created_at
+ WHERE `+s.table+`.created_at<=$7`, caller, key, r.BodyHash, r.Status, string(r.Response), r.CreatedAt.UnixNano(), time.Now().Add(-retention).UnixNano())
+	if err != nil {
+		return false, err
+	}
+	n, err := result.RowsAffected()
+	return n == 1, err
 }
 
 func unkeyed(ctx context.Context, fn func() (int, any, error)) (status int, resp any, err error) {

@@ -74,7 +74,7 @@ func TestIdempotentFailures(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	for name, store := range map[string]Store{"memory": NewMemoryStore(), "sql": sqlStore} {
+	for name, store := range map[string]Store{"memory": NewMemoryStore(), "sql": sqlStore, "plain": plainStore{NewMemoryStore()}} {
 		t.Run(name, func(t *testing.T) {
 			ctx := t.Context()
 			for key, tc := range map[string]struct {

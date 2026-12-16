@@ -1,3 +1,4 @@
+import { createHash } from 'node:crypto';
 import { Hono } from 'hono';
 import { HTTPException } from 'hono/http-exception';
 import { describeRoute, generateSpecs, openAPIRouteHandler, resolver } from 'hono-openapi';
@@ -14,6 +15,7 @@ import {
   type JoyApiEnv,
   MemoryIdempotencyStore,
   PageQuery,
+  type SyncIdempotencyStore,
   apiError,
   clientAuth,
   decodeCursor,
@@ -21,6 +23,7 @@ import {
   documentation,
   encodeCursor,
   idempotent,
+  idempotentSync,
   lookupKey,
   notFound,
   onError,
@@ -570,6 +573,9 @@ describe('idempotent & MemoryIdempotencyStore', () => {
           resultJson: JSON.stringify(record.result),
         });
       },
+      delete(storeKey: string): void {
+        rows.delete(storeKey);
+      },
     };
 
     const app = new Hono();
@@ -658,6 +664,463 @@ describe('idempotent & MemoryIdempotencyStore', () => {
     });
     expect(b2.status).toBe(200);
     expect(await b2.json()).toEqual({ ok: true, calls: 4 });
+  });
+});
+
+describe('idempotent v3 & idempotentSync', () => {
+  interface FakeSyncStore extends SyncIdempotencyStore {
+    readonly entries: Map<string, IdempotencyRecord>;
+    readonly txCalls: number;
+    readonly inTransaction: boolean;
+  }
+
+  function createFakeSyncStore(): FakeSyncStore {
+    let map = new Map<string, IdempotencyRecord>();
+    let txCalls = 0;
+    let inTransaction = false;
+
+    return {
+      get entries() {
+        return map;
+      },
+      get txCalls() {
+        return txCalls;
+      },
+      get inTransaction() {
+        return inTransaction;
+      },
+      get(storeKey: string): IdempotencyRecord | undefined {
+        return map.get(storeKey);
+      },
+      set(storeKey: string, record: IdempotencyRecord): void {
+        map.set(storeKey, record);
+      },
+      transaction<R>(fn: () => R): R {
+        txCalls += 1;
+        const snapshot = new Map(map);
+        const prevInTx = inTransaction;
+        inTransaction = true;
+        try {
+          return fn();
+        } catch (err) {
+          map = snapshot;
+          throw err;
+        } finally {
+          inTransaction = prevInTx;
+        }
+      },
+    };
+  }
+
+  it('prevents slow async store.get race by registering in-flight synchronously', async () => {
+    const backing = new MemoryIdempotencyStore();
+    let resolveSlowGet: ((value: IdempotencyRecord | undefined) => void) | undefined;
+    let getCount = 0;
+    const slowStore: IdempotencyStore = {
+      get(storeKey: string) {
+        getCount += 1;
+        if (getCount === 1) {
+          return new Promise<IdempotencyRecord | undefined>((resolve) => {
+            resolveSlowGet = resolve;
+          });
+        }
+        return backing.get(storeKey);
+      },
+      set(storeKey: string, record: IdempotencyRecord, ttlMs?: number) {
+        backing.set(storeKey, record, ttlMs);
+      },
+      delete(storeKey: string) {
+        backing.delete(storeKey);
+      },
+    };
+
+    let calls = 0;
+    const reqA = idempotent(slowStore, 'alice', 'key-slow-get', '{"a":1}', () => {
+      calls += 1;
+      return { id: `job_${calls}` };
+    });
+
+    // While A is blocked in store.get, B with same key+body immediately gets 409 in progress.
+    await expect(
+      idempotent(slowStore, 'alice', 'key-slow-get', '{"a":1}', () => {
+        calls += 1;
+        return { id: 'should_not_run' };
+      }),
+    ).rejects.toMatchObject({
+      status: 409,
+      code: 'conflict',
+      message: expect.stringMatching(/in progress/i),
+    });
+    expect(calls).toBe(0);
+
+    resolveSlowGet?.(undefined);
+    expect(await reqA).toEqual({ id: 'job_1' });
+    expect(calls).toBe(1);
+  });
+
+  it('keeps pending marker on success receipt write failure until TTL expires', async () => {
+    let clock = 1_000_000;
+    const backing = new MemoryIdempotencyStore({ now: () => clock });
+    let failReceipt = true;
+    const store: IdempotencyStore = {
+      get(storeKey: string) {
+        return backing.get(storeKey);
+      },
+      set(storeKey: string, record: IdempotencyRecord, ttlMs?: number) {
+        if (failReceipt && !record.bodyHash.startsWith('pending:')) {
+          throw new Error('receipt write failed');
+        }
+        backing.set(storeKey, record, ttlMs);
+      },
+      delete(storeKey: string) {
+        backing.delete(storeKey);
+      },
+    };
+
+    let calls = 0;
+    await expect(
+      idempotent(store, 'alice', 'key-receipt-fail', '{"amount":10}', () => {
+        calls += 1;
+        return { id: `order_${calls}` };
+      }),
+    ).rejects.toThrow('receipt write failed');
+    expect(calls).toBe(1);
+
+    // Retry while pending marker is still live -> 409 in progress, fn does not re-run.
+    await expect(
+      idempotent(store, 'alice', 'key-receipt-fail', '{"amount":10}', () => {
+        calls += 1;
+        return { id: `order_${calls}` };
+      }),
+    ).rejects.toMatchObject({
+      status: 409,
+      code: 'conflict',
+      message: expect.stringMatching(/in progress/i),
+    });
+    expect(calls).toBe(1);
+
+    // After TTL expires, pending marker is gone and fn can run again.
+    clock += DEFAULT_IDEMPOTENCY_TTL_MS + 1;
+    failReceipt = false;
+    const recovered = await idempotent(store, 'alice', 'key-receipt-fail', '{"amount":10}', () => {
+      calls += 1;
+      return { id: `order_${calls}` };
+    });
+    expect(recovered).toEqual({ id: 'order_2' });
+    expect(calls).toBe(2);
+  });
+
+  it('keeps pending marker when writing a 5xx error receipt fails', async () => {
+    const backing = new MemoryIdempotencyStore();
+    const store: IdempotencyStore = {
+      get(storeKey: string) {
+        return backing.get(storeKey);
+      },
+      set(storeKey: string, record: IdempotencyRecord, ttlMs?: number) {
+        if (!record.bodyHash.startsWith('pending:')) {
+          throw new Error('error receipt write failed');
+        }
+        backing.set(storeKey, record, ttlMs);
+      },
+      delete(storeKey: string) {
+        backing.delete(storeKey);
+      },
+    };
+
+    let calls = 0;
+    await expect(
+      idempotent(store, 'alice', 'key-5xx-receipt-fail', '{"x":1}', () => {
+        calls += 1;
+        throw apiError(503, 'upstream_unavailable', 'Try later');
+      }),
+    ).rejects.toThrow('error receipt write failed');
+    expect(calls).toBe(1);
+
+    await expect(
+      idempotent(store, 'alice', 'key-5xx-receipt-fail', '{"x":1}', () => {
+        calls += 1;
+        return { ok: true };
+      }),
+    ).rejects.toMatchObject({
+      status: 409,
+      code: 'conflict',
+      message: expect.stringMatching(/in progress/i),
+    });
+    expect(calls).toBe(1);
+  });
+
+  it('does not execute fn when pending placeholder write fails, and succeeds once store recovers', async () => {
+    const backing = new MemoryIdempotencyStore();
+    let failPending = true;
+    const store: IdempotencyStore = {
+      get(storeKey: string) {
+        return backing.get(storeKey);
+      },
+      set(storeKey: string, record: IdempotencyRecord, ttlMs?: number) {
+        if (failPending && record.bodyHash.startsWith('pending:')) {
+          throw new Error('store temporarily down');
+        }
+        backing.set(storeKey, record, ttlMs);
+      },
+      delete(storeKey: string) {
+        backing.delete(storeKey);
+      },
+    };
+
+    let calls = 0;
+    await expect(
+      idempotent(store, 'alice', 'key-pending-fail', '{"x":1}', () => {
+        calls += 1;
+        return { ok: true };
+      }),
+    ).rejects.toThrow('store temporarily down');
+    expect(calls).toBe(0);
+
+    failPending = false;
+    const result = await idempotent(store, 'alice', 'key-pending-fail', '{"x":1}', () => {
+      calls += 1;
+      return { ok: true };
+    });
+    expect(result).toEqual({ ok: true });
+    expect(calls).toBe(1);
+  });
+
+  it('calls store.delete on 4xx ApiError so the same key can be reused with a corrected body', async () => {
+    const backing = new MemoryIdempotencyStore();
+    const deleteSpy = vi.fn((storeKey: string) => {
+      backing.delete(storeKey);
+    });
+    const store: IdempotencyStore = {
+      get(storeKey: string) {
+        return backing.get(storeKey);
+      },
+      set(storeKey: string, record: IdempotencyRecord, ttlMs?: number) {
+        backing.set(storeKey, record, ttlMs);
+      },
+      delete: deleteSpy,
+    };
+
+    let calls = 0;
+    await expect(
+      idempotent(store, 'alice', 'key-422-release', '{"amount":-5}', () => {
+        calls += 1;
+        throw apiError(422, 'invalid_request', 'amount must be positive');
+      }),
+    ).rejects.toMatchObject({
+      status: 422,
+      code: 'invalid_request',
+      message: 'amount must be positive',
+    });
+    expect(deleteSpy).toHaveBeenCalledTimes(1);
+    expect(deleteSpy).toHaveBeenCalledWith('alice\0key-422-release');
+    expect(calls).toBe(1);
+
+    const retried = await idempotent(store, 'alice', 'key-422-release', '{"amount":50}', () => {
+      calls += 1;
+      return { id: 'order_ok' };
+    });
+    expect(retried).toEqual({ id: 'order_ok' });
+    expect(calls).toBe(2);
+  });
+
+  it('rejects requests when store already contains a pending record from another execution', async () => {
+    const store = new MemoryIdempotencyStore();
+    const bodyHash = createHash('sha256').update('{"x":1}', 'utf8').digest('hex');
+    store.set('alice\0key-other-pending', {
+      bodyHash: `pending:${bodyHash}`,
+      result: null,
+    });
+
+    let calls = 0;
+    await expect(
+      idempotent(store, 'alice', 'key-other-pending', '{"x":1}', () => {
+        calls += 1;
+        return { ok: true };
+      }),
+    ).rejects.toMatchObject({
+      status: 409,
+      code: 'conflict',
+      message: expect.stringMatching(/in progress/i),
+    });
+
+    await expect(
+      idempotent(store, 'alice', 'key-other-pending', '{"x":2}', () => {
+        calls += 1;
+        return { ok: true };
+      }),
+    ).rejects.toMatchObject({
+      status: 409,
+      code: 'conflict',
+      message: expect.stringMatching(/different request body/i),
+    });
+    expect(calls).toBe(0);
+  });
+
+  it('throws TypeError without running fn when store is missing delete', async () => {
+    const storeWithoutDelete = {
+      get: () => undefined,
+      set: () => {},
+    } as unknown as IdempotencyStore;
+
+    let calls = 0;
+    await expect(
+      idempotent(storeWithoutDelete, 'alice', 'key-no-delete', '{"x":1}', () => {
+        calls += 1;
+        return { ok: true };
+      }),
+    ).rejects.toThrow(TypeError);
+    expect(calls).toBe(0);
+  });
+
+  it('idempotentSync saves and replays on success', () => {
+    const store = createFakeSyncStore();
+    let calls = 0;
+
+    const first: { id: string } = idempotentSync(store, 'alice', 'sync-ok', '{"a":1}', () => {
+      expect(store.inTransaction).toBe(true);
+      calls += 1;
+      return { id: `item_${calls}` };
+    });
+    expect(first).toEqual({ id: 'item_1' });
+    expect(calls).toBe(1);
+
+    const replay: { id: string } = idempotentSync(store, 'alice', 'sync-ok', '{"a":1}', () => {
+      calls += 1;
+      return { id: `item_${calls}` };
+    });
+    expect(replay).toEqual({ id: 'item_1' });
+    expect(calls).toBe(1);
+
+    expect(() =>
+      idempotentSync(store, 'alice', 'sync-ok', '{"a":2}', () => ({ id: 'other' })),
+    ).toThrow(ApiError);
+  });
+
+  it('idempotentSync rolls back without saving on 5xx ApiError and ordinary Error so retries execute', () => {
+    const store = createFakeSyncStore();
+    let calls5xx = 0;
+
+    try {
+      idempotentSync(store, 'alice', 'sync-5xx', '{"a":1}', () => {
+        calls5xx += 1;
+        throw apiError(503, 'upstream_unavailable', 'Try later');
+      });
+      expect.unreachable();
+    } catch (err) {
+      expect(err).toBeInstanceOf(ApiError);
+      expect(err).toMatchObject({
+        status: 503,
+        code: 'upstream_unavailable',
+        message: 'Try later',
+      });
+    }
+    expect(store.entries.size).toBe(0);
+
+    const retry5xx = idempotentSync(store, 'alice', 'sync-5xx', '{"a":1}', () => {
+      calls5xx += 1;
+      return { ok: true };
+    });
+    expect(retry5xx).toEqual({ ok: true });
+    expect(calls5xx).toBe(2);
+
+    const store2 = createFakeSyncStore();
+    let callsErr = 0;
+    const rawBoom = new Error('boom secret');
+
+    try {
+      idempotentSync(store2, 'alice', 'sync-err', '{"b":1}', () => {
+        callsErr += 1;
+        throw rawBoom;
+      });
+      expect.unreachable();
+    } catch (err) {
+      expect(err).toBeInstanceOf(ApiError);
+      expect(err).toMatchObject({
+        status: 500,
+        code: 'internal',
+        message: 'Internal server error',
+        cause: rawBoom,
+      });
+    }
+    expect(store2.entries.size).toBe(0);
+
+    const retryErr = idempotentSync(store2, 'alice', 'sync-err', '{"b":1}', () => {
+      callsErr += 1;
+      return { recovered: true };
+    });
+    expect(retryErr).toEqual({ recovered: true });
+    expect(callsErr).toBe(2);
+  });
+
+  it('idempotentSync rejects Promise return value with TypeError and saves nothing', () => {
+    const store = createFakeSyncStore();
+
+    expect(() =>
+      idempotentSync(
+        store,
+        'alice',
+        'sync-promise',
+        '{"a":1}',
+        // @ts-expect-error idempotentSync rejects Promise-returning callbacks
+        async () => ({ ok: true }),
+      ),
+    ).toThrow(TypeError);
+    expect(store.entries.size).toBe(0);
+  });
+
+  it('idempotentSync returns 409 when store has a pending record', () => {
+    const store = createFakeSyncStore();
+    const bodyHash = createHash('sha256').update('{"a":1}', 'utf8').digest('hex');
+    store.set('alice\0sync-pending', {
+      bodyHash: `pending:${bodyHash}`,
+      result: null,
+    });
+
+    let calls = 0;
+    try {
+      idempotentSync(store, 'alice', 'sync-pending', '{"a":1}', () => {
+        calls += 1;
+        return { ok: true };
+      });
+      expect.unreachable();
+    } catch (err) {
+      expect(err).toBeInstanceOf(ApiError);
+      expect(err).toMatchObject({
+        status: 409,
+        code: 'conflict',
+        message: expect.stringMatching(/in progress/i),
+      });
+    }
+
+    try {
+      idempotentSync(store, 'alice', 'sync-pending', '{"a":2}', () => {
+        calls += 1;
+        return { ok: true };
+      });
+      expect.unreachable();
+    } catch (err) {
+      expect(err).toBeInstanceOf(ApiError);
+      expect(err).toMatchObject({
+        status: 409,
+        code: 'conflict',
+        message: expect.stringMatching(/different request body/i),
+      });
+    }
+    expect(calls).toBe(0);
+  });
+
+  it('idempotentSync executes fn inside store.transaction when key is empty', () => {
+    const store = createFakeSyncStore();
+    let seenInTx = false;
+
+    const result = idempotentSync(store, 'alice', undefined, '{"a":1}', () => {
+      seenInTx = store.inTransaction;
+      return { ok: true };
+    });
+    expect(result).toEqual({ ok: true });
+    expect(seenInTx).toBe(true);
+    expect(store.txCalls).toBe(1);
+    expect(store.entries.size).toBe(0);
   });
 });
 

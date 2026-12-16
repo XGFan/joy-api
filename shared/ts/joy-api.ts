@@ -2,7 +2,13 @@
  * Shared helpers for joy-api programmatic endpoints (Hono + hono-openapi + Zod).
  *
  * Source: github.com/XGFan/joy-api/shared/ts/joy-api.ts
- * Version: v2
+ * Version: v3
+ * Changes from v2:
+ * - `idempotent`: persists a `"pending:<bodyHash>"` placeholder before running `fn`,
+ *   propagates storage write/delete errors so failed receipts leave the pending marker (409)
+ *   instead of allowing re-execution, registers in-flight synchronously before `store.get`,
+ *   and requires `delete(storeKey)` on `IdempotencyStore`.
+ * - Added `idempotentSync` and `SyncIdempotencyStore` for synchronous transactional stores.
  * Changes from v1:
  * - `idempotent`: caches/replays 5xx `ApiError` and unexpected errors (as 500 `internal`),
  *   releases 4xx `ApiError` for retry, and rejects concurrent in-flight same-key requests with 409.
@@ -397,6 +403,14 @@ export interface IdempotencyStore {
     record: IdempotencyRecord,
     ttlMs?: number,
   ): void | Promise<void>;
+  delete(storeKey: string): void | Promise<void>;
+}
+
+export interface SyncIdempotencyStore {
+  get(storeKey: string): IdempotencyRecord | undefined;
+  set(storeKey: string, record: IdempotencyRecord, ttlMs?: number): void;
+  /** Runs fn inside one database transaction; commits on return, rolls back on throw. */
+  transaction<R>(fn: () => R): R;
 }
 
 export interface MemoryIdempotencyStoreOptions {
@@ -437,6 +451,10 @@ export class MemoryIdempotencyStore implements IdempotencyStore {
     });
   }
 
+  delete(storeKey: string): void {
+    this.entries.delete(storeKey);
+  }
+
   private prune(current: number): void {
     for (const [k, entry] of this.entries) {
       if (entry.expiresAt <= current) {
@@ -447,6 +465,7 @@ export class MemoryIdempotencyStore implements IdempotencyStore {
 }
 
 const STORED_ERROR_MARKER = '__joy_api_idempotency_error__';
+const PENDING_HASH_PREFIX = 'pending:';
 
 interface StoredErrorEnvelope {
   readonly [STORED_ERROR_MARKER]: 1;
@@ -456,20 +475,29 @@ interface StoredErrorEnvelope {
   readonly headers?: Record<string, string>;
 }
 
-const inFlightByStore = new WeakMap<IdempotencyStore, Map<string, string>>();
+interface InFlightEntry {
+  readonly bodyHash: string;
+}
 
-function getInFlightMap(store: IdempotencyStore): Map<string, string> {
+const inFlightByStore = new WeakMap<
+  IdempotencyStore | SyncIdempotencyStore,
+  Map<string, InFlightEntry>
+>();
+
+function getInFlightMap(
+  store: IdempotencyStore | SyncIdempotencyStore,
+): Map<string, InFlightEntry> {
   let map = inFlightByStore.get(store);
   if (!map) {
-    map = new Map<string, string>();
+    map = new Map<string, InFlightEntry>();
     inFlightByStore.set(store, map);
   }
   return map;
 }
 
-function isPromiseLike<T>(value: T | Promise<T>): value is Promise<T> {
+function isPromiseLike<T>(value: T | PromiseLike<T>): value is PromiseLike<T> {
   return (
-    typeof value === 'object' &&
+    (typeof value === 'object' || typeof value === 'function') &&
     value !== null &&
     typeof (value as PromiseLike<T>).then === 'function'
   );
@@ -548,13 +576,13 @@ function extractStoredError(record: IdempotencyRecord): IdempotencyError | undef
 }
 
 function throwIfInFlight(
-  inFlight: Map<string, string>,
+  inFlight: Map<string, InFlightEntry>,
   storeKey: string,
   bodyHash: string,
 ): void {
-  const pendingBodyHash = inFlight.get(storeKey);
-  if (pendingBodyHash !== undefined) {
-    if (pendingBodyHash !== bodyHash) {
+  const pending = inFlight.get(storeKey);
+  if (pending !== undefined) {
+    if (pending.bodyHash !== bodyHash) {
       throw apiError(
         409,
         'conflict',
@@ -570,6 +598,21 @@ function throwIfInFlight(
 }
 
 function replayRecord<T>(record: IdempotencyRecord, bodyHash: string): T {
+  if (record.bodyHash.startsWith(PENDING_HASH_PREFIX)) {
+    const pendingHash = record.bodyHash.slice(PENDING_HASH_PREFIX.length);
+    if (pendingHash !== bodyHash) {
+      throw apiError(
+        409,
+        'conflict',
+        'Idempotency-Key already used with a different request body',
+      );
+    }
+    throw apiError(
+      409,
+      'conflict',
+      'A request with this Idempotency-Key is already in progress',
+    );
+  }
   if (record.bodyHash !== bodyHash) {
     throw apiError(
       409,
@@ -592,14 +635,26 @@ function replayRecord<T>(record: IdempotencyRecord, bodyHash: string): T {
 /**
  * Execute `fn` with idempotency protection keyed by `(caller, key)`:
  * - If `key` is empty/undefined, `fn` runs directly without caching.
- * - If `(caller, key)` is currently in progress, throws a 409 `conflict` `ApiError`.
+ * - Registers `(caller, key)` in-flight synchronously before `store.get`; concurrent
+ *   same-key requests throw a 409 `conflict` `ApiError`.
+ * - If `(caller, key)` has a `"pending:"` record in `store`, throws a 409 `conflict`
+ *   `ApiError` (in-progress for matching body, mismatch for a different body).
  * - If `(caller, key)` already completed with the same `bodyText`, replays the cached
  *   success value or cached error response without re-running `fn`.
  * - If `(caller, key)` was used with a different `bodyText`, throws a 409 `conflict` `ApiError`.
- * - If `fn` throws a 4xx `ApiError`, the slot is released without saving so the caller can
- *   fix the request and retry with the same key.
+ * - Before running `fn`, persists a `"pending:<bodyHash>"` placeholder using the store's
+ *   default TTL. If writing the placeholder fails, throws that error without running `fn`.
+ * - If `fn` throws a 4xx `ApiError`, calls `store.delete(storeKey)` to release the placeholder
+ *   so the caller can fix the request and retry with the same key.
  * - If `fn` throws a 5xx `ApiError` or any other error, the error response (500 `internal` /
  *   `"Internal server error"` for non-`ApiError`) is saved and replayed for the TTL.
+ * - If finalizing (`set` or `delete`) fails after `fn` runs, propagates the storage error
+ *   and leaves the `"pending:"` placeholder until TTL expiry so retries receive 409 instead
+ *   of re-running `fn`.
+ *
+ * Concurrency guarantee: only guarantees single execution within a single process sharing
+ * the same `store` instance. Cross-process deduplication requires atomic store operations
+ * (not provided by this version).
  */
 export async function idempotent<T>(
   store: IdempotencyStore,
@@ -608,6 +663,10 @@ export async function idempotent<T>(
   bodyText: string,
   fn: () => Promise<T> | T,
 ): Promise<T> {
+  if (typeof store?.delete !== 'function') {
+    throw new TypeError('IdempotencyStore must implement delete(storeKey) in joy-api v3');
+  }
+
   if (!key) {
     return await fn();
   }
@@ -617,22 +676,30 @@ export async function idempotent<T>(
   const inFlight = getInFlightMap(store);
 
   throwIfInFlight(inFlight, storeKey, bodyHash);
-
-  const maybeExisting = store.get(storeKey);
-  const existing = isPromiseLike(maybeExisting) ? await maybeExisting : maybeExisting;
-  if (existing) {
-    return replayRecord<T>(existing, bodyHash);
-  }
-
-  throwIfInFlight(inFlight, storeKey, bodyHash);
-  inFlight.set(storeKey, bodyHash);
+  const flightEntry: InFlightEntry = { bodyHash };
+  inFlight.set(storeKey, flightEntry);
 
   try {
+    const maybeExisting = store.get(storeKey);
+    const existing = isPromiseLike(maybeExisting) ? await maybeExisting : maybeExisting;
+    if (existing) {
+      return replayRecord<T>(existing, bodyHash);
+    }
+
+    const maybePendingSet = store.set(storeKey, {
+      bodyHash: `${PENDING_HASH_PREFIX}${bodyHash}`,
+      result: null,
+    });
+    if (isPromiseLike(maybePendingSet)) {
+      await maybePendingSet;
+    }
+
     let result: T;
     try {
       result = await fn();
     } catch (err) {
       if (err instanceof ApiError && err.status >= 400 && err.status < 500) {
+        await store.delete(storeKey);
         throw err;
       }
       if (err instanceof ApiError) {
@@ -669,7 +736,86 @@ export async function idempotent<T>(
     await store.set(storeKey, { bodyHash, result });
     return result;
   } finally {
-    inFlight.delete(storeKey);
+    if (inFlight.get(storeKey) === flightEntry) {
+      inFlight.delete(storeKey);
+    }
+  }
+}
+
+/**
+ * Synchronous transactional variant of `idempotent` for stores (such as `node:sqlite`)
+ * that can commit business mutations and the idempotency receipt in one transaction:
+ * - If `key` is empty/undefined, executes `fn` inside `store.transaction` without caching.
+ * - If `key` is non-empty, checks the shared in-process in-flight map first, then runs
+ *   lookup, `fn`, and receipt persistence inside a single `store.transaction`.
+ * - Rejects async/thenable return values from `fn` with `TypeError` (rolling back the
+ *   transaction).
+ * - On error, the transaction rolls back so nothing is saved and the key is released:
+ *   `ApiError` is rethrown as-is, and non-`ApiError` is wrapped as 500 `internal` with
+ *   `cause`. Because failures roll back, 5xx errors are not cached and retries will
+ *   re-execute `fn`.
+ * - External side effects (push notifications, emails, outbound API calls) must be
+ *   performed after `idempotentSync` returns, not inside `fn`.
+ */
+export function idempotentSync<T>(
+  store: SyncIdempotencyStore,
+  caller: string,
+  key: string | undefined | null,
+  bodyText: string,
+  fn: () => T extends PromiseLike<unknown> ? never : T,
+): T {
+  if (!key) {
+    return store.transaction(() => {
+      const result = fn();
+      if (isPromiseLike(result)) {
+        throw new TypeError(
+          'idempotentSync callback must be synchronous and not return a Promise',
+        );
+      }
+      return result;
+    });
+  }
+
+  const storeKey = `${caller}\0${key}`;
+  const bodyHash = createHash('sha256').update(bodyText, 'utf8').digest('hex');
+  const inFlight = getInFlightMap(store);
+
+  throwIfInFlight(inFlight, storeKey, bodyHash);
+  const flightEntry: InFlightEntry = { bodyHash };
+  inFlight.set(storeKey, flightEntry);
+
+  try {
+    return store.transaction(() => {
+      const existing = store.get(storeKey);
+      if (existing) {
+        return replayRecord<T>(existing, bodyHash);
+      }
+
+      let result: T;
+      try {
+        result = fn();
+      } catch (err) {
+        if (err instanceof ApiError) {
+          throw err;
+        }
+        throw new ApiError(500, 'internal', 'Internal server error', undefined, {
+          cause: err,
+        });
+      }
+
+      if (isPromiseLike(result)) {
+        throw new TypeError(
+          'idempotentSync callback must be synchronous and not return a Promise',
+        );
+      }
+
+      store.set(storeKey, { bodyHash, result });
+      return result;
+    });
+  } finally {
+    if (inFlight.get(storeKey) === flightEntry) {
+      inFlight.delete(storeKey);
+    }
   }
 }
 

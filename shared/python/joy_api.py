@@ -1,7 +1,14 @@
 """Shared helpers for joy-api programmatic endpoints (FastAPI + Pydantic).
 
 Source: github.com/XGFan/joy-api/shared/python/joy_api.py
-Version: v2
+Version: v3
+Changes from v2:
+- `idempotent` / `idempotent_async`: persists a `"pending:"` placeholder before
+  running `fn`, preserves it on receipt write failure so retries return 409
+  instead of re-executing, and registers in-flight keys before `store.get`
+  without holding the lock across store I/O.
+- `IdempotencyStore` now requires `delete(store_key)` (implemented by
+  `MemoryIdempotencyStore`) to release placeholders on 4xx `ApiError`.
 Changes from v1:
 - `idempotent` / `idempotent_async`: caches/replays 5xx `ApiError` and unexpected errors
   (as 500 `internal`), releases 4xx `ApiError` for retry, and rejects concurrent in-flight
@@ -25,7 +32,7 @@ import weakref
 from collections.abc import Awaitable, Callable, Mapping
 from dataclasses import dataclass
 from enum import Enum
-from typing import Any, Generic, Protocol, TypeVar
+from typing import Any, Generic, NoReturn, Protocol, TypeVar
 
 from fastapi import FastAPI, Request
 from fastapi.exceptions import RequestValidationError
@@ -353,6 +360,12 @@ class IdempotencyRecord:
 
 
 class IdempotencyStore(Protocol):
+    """Storage protocol for idempotency records (v3 requires ``delete``).
+
+    Implementations must preserve ``record.body_hash`` verbatim: in-progress
+    placeholders use a ``"pending:"`` prefix.
+    """
+
     def get(self, store_key: str) -> IdempotencyRecord | None: ...
 
     def set(
@@ -361,6 +374,8 @@ class IdempotencyStore(Protocol):
         record: IdempotencyRecord,
         ttl_seconds: float | None = None,
     ) -> None: ...
+
+    def delete(self, store_key: str) -> None: ...
 
 
 class MemoryIdempotencyStore:
@@ -400,12 +415,17 @@ class MemoryIdempotencyStore:
             ttl = self._ttl_seconds if ttl_seconds is None else ttl_seconds
             self._entries[store_key] = (record, now + ttl)
 
+    def delete(self, store_key: str) -> None:
+        with self._lock:
+            self._entries.pop(store_key, None)
+
     def _prune(self, now: float) -> None:
         expired = [k for k, (_, exp) in self._entries.items() if exp <= now]
         for k in expired:
             self._entries.pop(k, None)
 
 
+_PENDING_BODY_HASH_PREFIX = "pending:"
 _STORED_ERROR_MARKER = "__joy_api_idempotency_error__"
 
 
@@ -414,7 +434,7 @@ class _InFlightState:
 
     def __init__(self) -> None:
         self.lock = threading.Lock()
-        self.keys: dict[str, str] = {}
+        self.keys: dict[str, tuple[str, object]] = {}
 
 
 _IN_FLIGHT_LOCK = threading.Lock()
@@ -491,7 +511,31 @@ def _extract_stored_error(record: IdempotencyRecord) -> IdempotencyError | None:
     return None
 
 
+def _require_delete(store: IdempotencyStore) -> None:
+    if not callable(getattr(store, "delete", None)):
+        raise TypeError(
+            "IdempotencyStore v3 requires a callable delete(store_key) method"
+        )
+
+
+def _conflict_for_hash(expected_hash: str, body_hash: str) -> ApiError:
+    if expected_hash != body_hash:
+        return ApiError(
+            409,
+            "conflict",
+            "Idempotency-Key already used with a different request body",
+        )
+    return ApiError(
+        409,
+        "conflict",
+        "A request with this Idempotency-Key is already in progress",
+    )
+
+
 def _replay_record(record: IdempotencyRecord, body_hash: str) -> Any:
+    if record.body_hash.startswith(_PENDING_BODY_HASH_PREFIX):
+        pending_hash = record.body_hash[len(_PENDING_BODY_HASH_PREFIX) :]
+        raise _conflict_for_hash(pending_hash, body_hash)
     if record.body_hash != body_hash:
         raise ApiError(
             409,
@@ -509,31 +553,69 @@ def _replay_record(record: IdempotencyRecord, body_hash: str) -> Any:
     return record.result
 
 
-def _acquire_or_replay(
+def _acquire_in_flight(
+    state: _InFlightState, store_key: str, body_hash: str
+) -> object:
+    token = object()
+    with state.lock:
+        entry = state.keys.get(store_key)
+        if entry is not None:
+            raise _conflict_for_hash(entry[0], body_hash)
+        state.keys[store_key] = (body_hash, token)
+    return token
+
+
+def _release_in_flight(
+    state: _InFlightState, store_key: str, token: object
+) -> None:
+    with state.lock:
+        entry = state.keys.get(store_key)
+        if entry is not None and entry[1] is token:
+            state.keys.pop(store_key, None)
+
+
+def _check_or_reserve(
+    store: IdempotencyStore, store_key: str, body_hash: str
+) -> tuple[bool, Any]:
+    existing = store.get(store_key)
+    if existing is not None:
+        return True, _replay_record(existing, body_hash)
+    store.set(
+        store_key,
+        IdempotencyRecord(
+            body_hash=f"{_PENDING_BODY_HASH_PREFIX}{body_hash}",
+            result=None,
+        ),
+    )
+    return False, None
+
+
+def _handle_execution_error(
     store: IdempotencyStore,
-    state: _InFlightState,
     store_key: str,
     body_hash: str,
-) -> tuple[bool, Any]:
-    with state.lock:
-        pending_hash = state.keys.get(store_key)
-        if pending_hash is not None:
-            if pending_hash != body_hash:
-                raise ApiError(
-                    409,
-                    "conflict",
-                    "Idempotency-Key already used with a different request body",
-                )
-            raise ApiError(
-                409,
-                "conflict",
-                "A request with this Idempotency-Key is already in progress",
-            )
-        existing = store.get(store_key)
-        if existing is not None:
-            return True, _replay_record(existing, body_hash)
-        state.keys[store_key] = body_hash
-        return False, None
+    exc: Exception,
+) -> NoReturn:
+    if isinstance(exc, ApiError):
+        if 400 <= exc.status < 500:
+            store.delete(store_key)
+            raise exc
+        stored_err = IdempotencyError(
+            status=exc.status,
+            code=exc.code,
+            message=exc.message,
+            headers=dict(exc.headers) if exc.headers else None,
+        )
+        store.set(store_key, _make_error_record(body_hash, stored_err))
+        raise exc
+    logger.exception("Unhandled exception in idempotent handler: %s", exc)
+    stored_err = IdempotencyError(
+        status=500,
+        code="internal",
+        message="Internal server error",
+    )
+    store.set(store_key, _make_error_record(body_hash, stored_err))
+    raise ApiError(500, "internal", "Internal server error") from exc
 
 
 def _hash_body(body_text: str | bytes) -> str:
@@ -551,57 +633,51 @@ def idempotent(
     """Execute *fn* with idempotency protection keyed by ``(caller, key)``.
 
     - If *key* is empty or ``None``, runs *fn* directly without caching.
-    - If ``(caller, key)`` is currently in progress, raises 409 ``conflict``.
+    - Requires *store* to expose a callable ``delete(store_key)`` method
+      (raises ``TypeError`` otherwise without executing *fn*).
+    - If ``(caller, key)`` is currently in progress (in-flight in this process
+      or stored as ``"pending:"``), raises 409 ``conflict``.
     - If ``(caller, key)`` already completed with the same *body_text*, replays
       the cached result or cached error response without re-running *fn*.
     - If ``(caller, key)`` was used with a different *body_text*, raises 409
       ``conflict`` ``ApiError``.
-    - If *fn* raises a 4xx ``ApiError``, the slot is released without saving so
-      the caller can fix the request and retry with the same key.
+    - Persists a ``"pending:"`` placeholder before invoking *fn*; if writing
+      the final receipt or deleting the placeholder fails, the store error is
+      raised and the placeholder stays until TTL expiry so retries return 409
+      instead of re-executing *fn*.
+    - If *fn* raises a 4xx ``ApiError``, deletes the placeholder via
+      ``store.delete`` so the caller can fix the request and retry with the
+      same key.
     - If *fn* raises a 5xx ``ApiError`` or any other ``Exception``, the error
       response (500 ``internal`` / ``"Internal server error"`` for non-``ApiError``)
       is saved and replayed for the TTL.
+
+    Guarantees at-most-once execution only within a single process sharing the
+    same *store* instance; cross-process exclusivity requires atomic operations
+    in the backing store (not provided in v3).
     """
+    _require_delete(store)
     if not key:
         return fn()
 
     store_key = f"{caller}\0{key}"
     body_hash = _hash_body(body_text)
     state = _get_in_flight_state(store)
-
-    replayed, cached = _acquire_or_replay(store, state, store_key, body_hash)
-    if replayed:
-        return cached
-
+    token = _acquire_in_flight(state, store_key, body_hash)
     try:
+        replayed, cached = _check_or_reserve(store, store_key, body_hash)
+        if replayed:
+            return cached
+
         try:
             result = fn()
-        except ApiError as exc:
-            if 400 <= exc.status < 500:
-                raise
-            stored_err = IdempotencyError(
-                status=exc.status,
-                code=exc.code,
-                message=exc.message,
-                headers=dict(exc.headers) if exc.headers else None,
-            )
-            store.set(store_key, _make_error_record(body_hash, stored_err))
-            raise
         except Exception as exc:
-            logger.exception("Unhandled exception in idempotent handler: %s", exc)
-            stored_err = IdempotencyError(
-                status=500,
-                code="internal",
-                message="Internal server error",
-            )
-            store.set(store_key, _make_error_record(body_hash, stored_err))
-            raise ApiError(500, "internal", "Internal server error") from exc
+            _handle_execution_error(store, store_key, body_hash, exc)
 
         store.set(store_key, IdempotencyRecord(body_hash=body_hash, result=result))
         return result
     finally:
-        with state.lock:
-            state.keys.pop(store_key, None)
+        _release_in_flight(state, store_key, token)
 
 
 async def idempotent_async(
@@ -611,47 +687,36 @@ async def idempotent_async(
     body_text: str | bytes,
     fn: Callable[[], Awaitable[T]],
 ) -> T:
-    """Async counterpart to :func:`idempotent` for ``async def`` FastAPI routes."""
+    """Async counterpart to :func:`idempotent` for ``async def`` FastAPI routes.
+
+    Shares in-flight tracking per *store* with :func:`idempotent` and provides
+    the same single-process guarantee (cross-process exclusivity requires
+    atomic operations in the backing store, not provided in v3). If *fn* is
+    cancelled (``asyncio.CancelledError``), clears the in-flight registration
+    and re-raises without modifying the stored ``"pending:"`` placeholder.
+    """
+    _require_delete(store)
     if not key:
         return await fn()
 
     store_key = f"{caller}\0{key}"
     body_hash = _hash_body(body_text)
     state = _get_in_flight_state(store)
-
-    replayed, cached = _acquire_or_replay(store, state, store_key, body_hash)
-    if replayed:
-        return cached
-
+    token = _acquire_in_flight(state, store_key, body_hash)
     try:
+        replayed, cached = _check_or_reserve(store, store_key, body_hash)
+        if replayed:
+            return cached
+
         try:
             result = await fn()
-        except ApiError as exc:
-            if 400 <= exc.status < 500:
-                raise
-            stored_err = IdempotencyError(
-                status=exc.status,
-                code=exc.code,
-                message=exc.message,
-                headers=dict(exc.headers) if exc.headers else None,
-            )
-            store.set(store_key, _make_error_record(body_hash, stored_err))
-            raise
         except Exception as exc:
-            logger.exception("Unhandled exception in idempotent handler: %s", exc)
-            stored_err = IdempotencyError(
-                status=500,
-                code="internal",
-                message="Internal server error",
-            )
-            store.set(store_key, _make_error_record(body_hash, stored_err))
-            raise ApiError(500, "internal", "Internal server error") from exc
+            _handle_execution_error(store, store_key, body_hash, exc)
 
         store.set(store_key, IdempotencyRecord(body_hash=body_hash, result=result))
         return result
     finally:
-        with state.lock:
-            state.keys.pop(store_key, None)
+        _release_in_flight(state, store_key, token)
 
 
 # ---------------------------------------------------------------------------

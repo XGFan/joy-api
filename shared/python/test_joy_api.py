@@ -2,10 +2,11 @@ from __future__ import annotations
 
 import asyncio
 import base64
+import hashlib
 import json
 import logging
 import threading
-from collections.abc import Iterator, Mapping
+from collections.abc import Callable, Iterator, Mapping
 from typing import Any
 
 import pytest
@@ -561,6 +562,9 @@ def test_idempotent_sync_concurrent_in_flight_and_v1_store_compat() -> None:
         ) -> None:
             self._rows[store_key] = (record.body_hash, json.dumps(record.result))
 
+        def delete(self, store_key: str) -> None:
+            self._rows.pop(store_key, None)
+
     store = _LegacyJsonStore()
     started = threading.Event()
     release = threading.Event()
@@ -642,6 +646,455 @@ def test_idempotent_sync_concurrent_in_flight_and_v1_store_compat() -> None:
     assert c2.status_code == 500
     assert c2.json() == {"error": "internal", "message": "Internal server error"}
     assert calls == 2
+
+
+def _run_idempotent(
+    is_async: bool,
+    store: Any,
+    caller: str,
+    key: str | None,
+    body_text: str | bytes,
+    fn: Callable[[], Any],
+) -> Any:
+    if not is_async:
+        return idempotent(store, caller, key, body_text, fn)
+
+    async def _async_fn() -> Any:
+        return fn()
+
+    return asyncio.run(idempotent_async(store, caller, key, body_text, _async_fn))
+
+
+def test_idempotent_in_flight_registered_before_store_get() -> None:
+    backing = MemoryIdempotencyStore()
+    in_get = threading.Event()
+    release_get = threading.Event()
+    get_calls = 0
+
+    class _BlockingGetStore:
+        def get(self, store_key: str) -> IdempotencyRecord | None:
+            nonlocal get_calls
+            get_calls += 1
+            if get_calls == 1:
+                in_get.set()
+                assert release_get.wait(timeout=5.0)
+            return backing.get(store_key)
+
+        def set(
+            self,
+            store_key: str,
+            record: IdempotencyRecord,
+            ttl_seconds: float | None = None,
+        ) -> None:
+            backing.set(store_key, record, ttl_seconds)
+
+        def delete(self, store_key: str) -> None:
+            backing.delete(store_key)
+
+    store = _BlockingGetStore()
+    fn_calls = 0
+    results: list[dict[str, int]] = []
+    errors: list[BaseException] = []
+
+    def action() -> dict[str, int]:
+        nonlocal fn_calls
+        fn_calls += 1
+        return {"n": fn_calls}
+
+    def run_a() -> None:
+        try:
+            results.append(idempotent(store, "alice", "k-get-race", '{"a":1}', action))
+        except BaseException as exc:  # pragma: no cover - surfaced via assertion below
+            errors.append(exc)
+
+    thread_a = threading.Thread(target=run_a)
+    thread_a.start()
+    assert in_get.wait(timeout=5.0)
+
+    # While thread A is blocked inside store.get, thread B immediately sees 409 in progress.
+    with pytest.raises(ApiError) as exc_same:
+        idempotent(store, "alice", "k-get-race", '{"a":1}', action)
+    assert exc_same.value.status == 409
+    assert exc_same.value.code == "conflict"
+    assert "in progress" in exc_same.value.message.lower()
+
+    with pytest.raises(ApiError) as exc_diff:
+        idempotent(store, "alice", "k-get-race", '{"a":2}', action)
+    assert exc_diff.value.status == 409
+    assert exc_diff.value.code == "conflict"
+    assert "different request body" in exc_diff.value.message.lower()
+
+    assert get_calls == 1
+    assert fn_calls == 0
+
+    release_get.set()
+    thread_a.join(timeout=5.0)
+    assert errors == []
+    assert results == [{"n": 1}]
+    assert fn_calls == 1
+
+    # Subsequent replay returns cached value without re-executing.
+    assert idempotent(store, "alice", "k-get-race", '{"a":1}', action) == {"n": 1}
+    assert fn_calls == 1
+
+
+@pytest.mark.parametrize("is_async", [False, True])
+def test_idempotent_success_receipt_write_failure(is_async: bool) -> None:
+    now = [1000.0]
+    backing = MemoryIdempotencyStore(clock=lambda: now[0])
+    fail_receipt = True
+
+    class _FailReceiptStore:
+        def get(self, store_key: str) -> IdempotencyRecord | None:
+            return backing.get(store_key)
+
+        def set(
+            self,
+            store_key: str,
+            record: IdempotencyRecord,
+            ttl_seconds: float | None = None,
+        ) -> None:
+            if fail_receipt and not record.body_hash.startswith("pending:"):
+                raise RuntimeError("receipt write failed")
+            backing.set(store_key, record, ttl_seconds)
+
+        def delete(self, store_key: str) -> None:
+            backing.delete(store_key)
+
+    store = _FailReceiptStore()
+    calls = 0
+
+    def action() -> dict[str, int]:
+        nonlocal calls
+        calls += 1
+        return {"run": calls}
+
+    with pytest.raises(RuntimeError, match="receipt write failed"):
+        _run_idempotent(is_async, store, "alice", "k-receipt-ok", '{"x":1}', action)
+    assert calls == 1
+
+    # Pending placeholder remains in store; retry returns 409 in progress without re-running.
+    with pytest.raises(ApiError) as exc_retry:
+        _run_idempotent(is_async, store, "alice", "k-receipt-ok", '{"x":1}', action)
+    assert exc_retry.value.status == 409
+    assert exc_retry.value.code == "conflict"
+    assert "in progress" in exc_retry.value.message.lower()
+    assert calls == 1
+
+    # Once TTL expires, placeholder expires and the key can execute again.
+    now[0] += DEFAULT_IDEMPOTENCY_TTL_SECONDS + 1.0
+    fail_receipt = False
+    assert _run_idempotent(is_async, store, "alice", "k-receipt-ok", '{"x":1}', action) == {
+        "run": 2
+    }
+    assert calls == 2
+
+
+@pytest.mark.parametrize("is_async", [False, True])
+def test_idempotent_5xx_receipt_write_failure(is_async: bool) -> None:
+    backing = MemoryIdempotencyStore()
+
+    class _FailErrorReceiptStore:
+        def get(self, store_key: str) -> IdempotencyRecord | None:
+            return backing.get(store_key)
+
+        def set(
+            self,
+            store_key: str,
+            record: IdempotencyRecord,
+            ttl_seconds: float | None = None,
+        ) -> None:
+            if not record.body_hash.startswith("pending:"):
+                raise RuntimeError("error receipt write failed")
+            backing.set(store_key, record, ttl_seconds)
+
+        def delete(self, store_key: str) -> None:
+            backing.delete(store_key)
+
+    store = _FailErrorReceiptStore()
+    calls = 0
+
+    def fail_503() -> dict[str, str]:
+        nonlocal calls
+        calls += 1
+        raise ApiError(503, "upstream_unavailable", "Try again")
+
+    with pytest.raises(RuntimeError, match="error receipt write failed"):
+        _run_idempotent(is_async, store, "alice", "k-receipt-503", '{"x":1}', fail_503)
+    assert calls == 1
+
+    with pytest.raises(ApiError) as exc_retry:
+        _run_idempotent(is_async, store, "alice", "k-receipt-503", '{"x":1}', fail_503)
+    assert exc_retry.value.status == 409
+    assert exc_retry.value.code == "conflict"
+    assert "in progress" in exc_retry.value.message.lower()
+    assert calls == 1
+
+
+@pytest.mark.parametrize("is_async", [False, True])
+def test_idempotent_pending_write_failure(is_async: bool) -> None:
+    backing = MemoryIdempotencyStore()
+    fail_pending = True
+
+    class _FailPendingStore:
+        def get(self, store_key: str) -> IdempotencyRecord | None:
+            return backing.get(store_key)
+
+        def set(
+            self,
+            store_key: str,
+            record: IdempotencyRecord,
+            ttl_seconds: float | None = None,
+        ) -> None:
+            if fail_pending and record.body_hash.startswith("pending:"):
+                raise RuntimeError("pending write failed")
+            backing.set(store_key, record, ttl_seconds)
+
+        def delete(self, store_key: str) -> None:
+            backing.delete(store_key)
+
+    store = _FailPendingStore()
+    calls = 0
+
+    def action() -> dict[str, int]:
+        nonlocal calls
+        calls += 1
+        return {"run": calls}
+
+    with pytest.raises(RuntimeError, match="pending write failed"):
+        _run_idempotent(is_async, store, "alice", "k-pending-fail", '{"x":1}', action)
+    assert calls == 0
+
+    # In-flight state was released, so retrying once storage recovers runs fn.
+    fail_pending = False
+    assert _run_idempotent(
+        is_async, store, "alice", "k-pending-fail", '{"x":1}', action
+    ) == {"run": 1}
+    assert calls == 1
+
+
+@pytest.mark.parametrize("is_async", [False, True])
+def test_idempotent_4xx_deletes_placeholder(is_async: bool) -> None:
+    backing = MemoryIdempotencyStore()
+    deleted: list[str] = []
+
+    class _TrackingStore:
+        def get(self, store_key: str) -> IdempotencyRecord | None:
+            return backing.get(store_key)
+
+        def set(
+            self,
+            store_key: str,
+            record: IdempotencyRecord,
+            ttl_seconds: float | None = None,
+        ) -> None:
+            backing.set(store_key, record, ttl_seconds)
+
+        def delete(self, store_key: str) -> None:
+            deleted.append(store_key)
+            backing.delete(store_key)
+
+    store = _TrackingStore()
+    calls = 0
+
+    def fail_422() -> dict[str, str]:
+        nonlocal calls
+        calls += 1
+        raise ApiError(422, "invalid_request", "amount must be positive")
+
+    with pytest.raises(ApiError) as exc_422:
+        _run_idempotent(is_async, store, "alice", "k-422-del", '{"amount":-1}', fail_422)
+    assert exc_422.value.status == 422
+    assert calls == 1
+    assert deleted == ["alice\0k-422-del"]
+
+    def succeed() -> dict[str, str]:
+        nonlocal calls
+        calls += 1
+        return {"ok": "yes"}
+
+    assert _run_idempotent(
+        is_async, store, "alice", "k-422-del", '{"amount":10}', succeed
+    ) == {"ok": "yes"}
+    assert calls == 2
+
+    # If delete fails on 4xx, the store error propagates and pending stays in place.
+    fail_del_backing = MemoryIdempotencyStore()
+
+    class _FailDeleteStore:
+        def get(self, store_key: str) -> IdempotencyRecord | None:
+            return fail_del_backing.get(store_key)
+
+        def set(
+            self,
+            store_key: str,
+            record: IdempotencyRecord,
+            ttl_seconds: float | None = None,
+        ) -> None:
+            fail_del_backing.set(store_key, record, ttl_seconds)
+
+        def delete(self, store_key: str) -> None:
+            raise RuntimeError("delete failed")
+
+    fail_del_store = _FailDeleteStore()
+    fail_del_calls = 0
+
+    def fail_422_again() -> dict[str, str]:
+        nonlocal fail_del_calls
+        fail_del_calls += 1
+        raise ApiError(422, "invalid_request", "still invalid")
+
+    with pytest.raises(RuntimeError, match="delete failed"):
+        _run_idempotent(
+            is_async, fail_del_store, "alice", "k-422-del-err", '{"a":1}', fail_422_again
+        )
+    assert fail_del_calls == 1
+
+    with pytest.raises(ApiError) as exc_stuck:
+        _run_idempotent(
+            is_async, fail_del_store, "alice", "k-422-del-err", '{"a":1}', fail_422_again
+        )
+    assert exc_stuck.value.status == 409
+    assert exc_stuck.value.code == "conflict"
+    assert "in progress" in exc_stuck.value.message.lower()
+    assert fail_del_calls == 1
+
+
+@pytest.mark.parametrize("is_async", [False, True])
+def test_idempotent_existing_pending_record_in_store(is_async: bool) -> None:
+    store = MemoryIdempotencyStore()
+    body = '{"order":1}'
+    body_hash = hashlib.sha256(body.encode("utf-8")).hexdigest()
+    store.set(
+        "alice\0k-foreign-pending",
+        IdempotencyRecord(body_hash=f"pending:{body_hash}", result=None),
+    )
+
+    calls = 0
+
+    def action() -> dict[str, int]:
+        nonlocal calls
+        calls += 1
+        return {"n": calls}
+
+    with pytest.raises(ApiError) as exc_same:
+        _run_idempotent(is_async, store, "alice", "k-foreign-pending", body, action)
+    assert exc_same.value.status == 409
+    assert exc_same.value.code == "conflict"
+    assert "in progress" in exc_same.value.message.lower()
+    assert calls == 0
+
+    with pytest.raises(ApiError) as exc_diff:
+        _run_idempotent(
+            is_async, store, "alice", "k-foreign-pending", '{"order":2}', action
+        )
+    assert exc_diff.value.status == 409
+    assert exc_diff.value.code == "conflict"
+    assert "different request body" in exc_diff.value.message.lower()
+    assert calls == 0
+
+
+@pytest.mark.parametrize("is_async", [False, True])
+def test_idempotent_store_missing_delete_raises_type_error(is_async: bool) -> None:
+    class _V2StoreWithoutDelete:
+        def get(self, store_key: str) -> IdempotencyRecord | None:
+            return None
+
+        def set(
+            self,
+            store_key: str,
+            record: IdempotencyRecord,
+            ttl_seconds: float | None = None,
+        ) -> None:
+            pass
+
+    class _StoreWithNonCallableDelete(_V2StoreWithoutDelete):
+        delete = None
+
+    calls = 0
+
+    def action() -> dict[str, int]:
+        nonlocal calls
+        calls += 1
+        return {"n": calls}
+
+    for bad_store in (_V2StoreWithoutDelete(), _StoreWithNonCallableDelete()):
+        with pytest.raises(TypeError, match="delete"):
+            _run_idempotent(is_async, bad_store, "alice", "k-no-del", '{"a":1}', action)
+        assert calls == 0
+
+
+def test_idempotent_async_cancellation_keeps_pending_and_clears_in_flight() -> None:
+    now = [1000.0]
+    backing = MemoryIdempotencyStore(clock=lambda: now[0])
+    set_calls = 0
+    delete_calls = 0
+
+    class _CountingStore:
+        def get(self, store_key: str) -> IdempotencyRecord | None:
+            return backing.get(store_key)
+
+        def set(
+            self,
+            store_key: str,
+            record: IdempotencyRecord,
+            ttl_seconds: float | None = None,
+        ) -> None:
+            nonlocal set_calls
+            set_calls += 1
+            backing.set(store_key, record, ttl_seconds)
+
+        def delete(self, store_key: str) -> None:
+            nonlocal delete_calls
+            delete_calls += 1
+            backing.delete(store_key)
+
+    store = _CountingStore()
+
+    async def run() -> None:
+        started = asyncio.Event()
+        never = asyncio.Event()
+        calls = 0
+
+        async def slow() -> dict[str, int]:
+            nonlocal calls
+            calls += 1
+            started.set()
+            await never.wait()
+            return {"n": calls}
+
+        task = asyncio.create_task(
+            idempotent_async(store, "alice", "k-cancel", b'{"a":1}', slow)
+        )
+        await started.wait()
+        task.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await task
+
+        # Only the initial pending write occurred; no error record or delete was issued.
+        assert set_calls == 1
+        assert delete_calls == 0
+
+        # Retrying sees the stored pending placeholder (409 in progress).
+        with pytest.raises(ApiError) as exc_pending:
+            await idempotent_async(store, "alice", "k-cancel", b'{"a":1}', slow)
+        assert exc_pending.value.status == 409
+        assert "in progress" in exc_pending.value.message.lower()
+        assert calls == 1
+
+        # After TTL expires, execution succeeds — confirming in-flight entry was cleared.
+        now[0] += DEFAULT_IDEMPOTENCY_TTL_SECONDS + 1.0
+
+        async def ok() -> dict[str, int]:
+            nonlocal calls
+            calls += 1
+            return {"n": calls}
+
+        assert await idempotent_async(store, "alice", "k-cancel", b'{"a":1}', ok) == {
+            "n": 2
+        }
+
+    asyncio.run(run())
 
 
 def test_customize_openapi() -> None:
